@@ -1,0 +1,28 @@
+# Environment variables and secrets
+.env
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary local AI execution debug traces (confidential recruitment data)
+debug/traces/
+*.jsonl
+.ai_traces/

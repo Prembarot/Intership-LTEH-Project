@@ -25,6 +25,7 @@ from services.jd_generation.jd_generator import (
 from services.resume_processing.candidate_scoring_service import (
     SKILL_TAXONOMY,
     calculate_component_scores,
+    calculate_dynamic_component_scores,
     compute_confidence_indicators,
     evaluate_certifications_and_additional,
     evaluate_education_match,
@@ -352,20 +353,40 @@ def match_resume_to_jd(
         cert_summary,
     ]
 
-    scores = calculate_component_scores(
-        skill_ratio=skill_ratio,
-        experience_ratio=exp_ratio,
-        education_ratio=edu_ratio,
-        semantic_ratio=sem_ratio,
-        projects_ratio=proj_ratio,
-        weights=active_weights,
-        notes=notes,
-        certifications_ratio=cert_ratio,
-    )
+    if active_weights.categories:
+        scores = calculate_dynamic_component_scores(
+            weights=active_weights,
+            approved_jd=approved_jd,
+            extracted_resume=extracted_resume,
+            skill_details=skill_details,
+            skill_ratio=skill_ratio,
+            exp_ratio=exp_ratio,
+            exp_details=exp_details,
+            edu_ratio=edu_ratio,
+            edu_summary=edu_summary,
+            sem_ratio=sem_ratio,
+            sem_method=sem_method,
+            proj_ratio=proj_ratio,
+            proj_matches=proj_matches,
+            cert_ratio=cert_ratio,
+            cert_summary=cert_summary,
+            notes=notes,
+        )
+    else:
+        scores = calculate_component_scores(
+            skill_ratio=skill_ratio,
+            experience_ratio=exp_ratio,
+            education_ratio=edu_ratio,
+            semantic_ratio=sem_ratio,
+            projects_ratio=proj_ratio,
+            weights=active_weights,
+            notes=notes,
+            certifications_ratio=cert_ratio,
+        )
 
     emit_trace_stage(
         stage="Module 2: Candidate Scoring",
-        operation_name="calculate_component_scores",
+        operation_name="calculate_dynamic_component_scores" if active_weights.categories else "calculate_component_scores",
         ai_api_used=False,
         result_source="PYTHON_LOCAL",
         input_info={
@@ -382,14 +403,18 @@ def match_resume_to_jd(
         execution_info={"api_operation": "python_deterministic_weighted_scoring"},
         python_processing={
             "source_file": "backend/services/resume_processing/candidate_scoring_service.py",
-            "function_name": "calculate_component_scores",
+            "function_name": "calculate_dynamic_component_scores" if active_weights.categories else "calculate_component_scores",
             "calculations_and_scoring": {
-                "technical_skills_score": f"{round(skill_ratio, 4)} * {active_weights.technical_skills} = {scores.technical_skills_score}",
-                "experience_score": f"{round(exp_ratio, 4)} * {active_weights.experience} = {scores.experience_score}",
-                "education_score": f"{round(edu_ratio, 4)} * {active_weights.education} = {scores.education_score}",
-                "semantic_similarity_score": f"{round(sem_ratio, 4)} * {active_weights.semantic_similarity} = {scores.semantic_similarity_score}",
-                "projects_score": f"{round(proj_ratio, 4)} * {active_weights.projects_and_responsibilities} = {scores.projects_and_responsibilities_score}",
-                "certifications_score": f"{round(cert_ratio, 4)} * {active_weights.certifications_and_additional} = {scores.certifications_and_additional_score}",
+                "dynamic_categories": [
+                    {
+                        "category_name": c.category_name,
+                        "weight_percentage": c.weight_percentage,
+                        "raw_ratio": c.raw_ratio,
+                        "weighted_score": c.weighted_score,
+                        "evaluation_method": c.evaluation_method,
+                    }
+                    for c in scores.category_scores
+                ],
                 "formula": scores.formula_description,
             },
             "intermediate_results": {

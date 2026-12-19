@@ -293,7 +293,20 @@ def test_zero_unnecessary_gemini_calls_and_on_demand_report_workflow(tmp_path: P
         ):
             r_up = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": json.dumps(jd_dict)},
+                data={
+                    "approved_jd_json": json.dumps(jd_dict),
+                    "scoring_weights_json": json.dumps(
+                        {
+                            "categories": [
+                                {"category_name": "Technical Skills", "weight": 40.0},
+                                {"category_name": "Experience", "weight": 20.0},
+                                {"category_name": "Education", "weight": 10.0},
+                                {"category_name": "Semantic Fit", "weight": 15.0},
+                                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                            ]
+                        }
+                    ),
+                },
                 files=[("files", ("cand.pdf", pdf_blob, "application/pdf"))],
             )
             assert r_up.status_code == 202

@@ -27,6 +27,7 @@ BACKEND_DIR = Path(__file__).resolve().parent / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from schemas.matching_schema import normalize_category_name_key  # noqa: E402
 from services.jd_generation.jd_generator import (  # noqa: E402
     format_jd_document,
     sanitize_error_message,
@@ -274,6 +275,11 @@ def _init_state() -> None:
         "skills_multiselect": [],
         "manual_skill_input": "",
         # Module 2 state
+        "scoring_weight_rows": [
+            {"id": idx, "category_name": "", "weight": None}
+            for idx in range(5)
+        ],
+        "next_weight_row_id": 5,
         "removed_pdf_names": set(),
         "pending_external_jd": None,
         "pending_external_jd_meta": None,
@@ -1027,16 +1033,124 @@ def render_step_03_resume_upload(backend_url: str) -> None:
             )
 
         st.markdown("---")
-        with st.expander("Configure Hybrid Scoring Weights (Default: 35 / 25 / 10 / 20 / 10)"):
-            w1, w2, w3, w4, w5 = st.columns(5)
-            w_tech = w1.number_input("Technical Skills %", 0.0, 100.0, 35.0, 1.0, key="w_tech")
-            w_exp = w2.number_input("Experience %", 0.0, 100.0, 25.0, 1.0, key="w_exp")
-            w_edu = w3.number_input("Education %", 0.0, 100.0, 10.0, 1.0, key="w_edu")
-            w_sem = w4.number_input("Semantic %", 0.0, 100.0, 20.0, 1.0, key="w_sem")
-            w_proj = w5.number_input("Projects & Resp. %", 0.0, 100.0, 10.0, 1.0, key="w_proj")
-            w_sum = w_tech + w_exp + w_edu + w_sem + w_proj
-            if abs(w_sum - 100.0) > 0.01:
-                st.error(f"Weights must sum to 100.0 (currently {w_sum:.1f}).")
+        with st.expander("Configure Hybrid Scoring Weights", expanded=True):
+            st.caption(
+                "Define at least 5 scoring categories and allocate weights summing to exactly 100%. "
+                "Add extra categories as needed."
+            )
+            weight_rows: list[dict[str, Any]] = st.session_state["scoring_weight_rows"]
+
+            h1, h2, h3 = st.columns([5, 3, 2])
+            h1.markdown("**Category Name**")
+            h2.markdown("**Weight (%)**")
+            h3.markdown("**Action**")
+
+            for idx, row in enumerate(weight_rows):
+                rid = row["id"]
+                name_key = f"weight_cat_name_{rid}"
+                pct_key = f"weight_cat_pct_{rid}"
+                if name_key not in st.session_state:
+                    st.session_state[name_key] = row.get("category_name", "")
+                if pct_key not in st.session_state:
+                    st.session_state[pct_key] = row.get("weight", None)
+
+                c_name, c_pct, c_act = st.columns([5, 3, 2])
+                entered_name = c_name.text_input(
+                    f"Category Name {idx + 1}",
+                    placeholder="Enter category name",
+                    key=name_key,
+                    label_visibility="collapsed",
+                )
+                entered_pct = c_pct.number_input(
+                    f"Weight (%) {idx + 1}",
+                    step=1.0,
+                    placeholder="0.0",
+                    key=pct_key,
+                    label_visibility="collapsed",
+                )
+                row["category_name"] = entered_name
+                row["weight"] = entered_pct
+
+                if idx >= 5:
+                    if c_act.button("Remove", key=f"rm_weight_row_{rid}", use_container_width=True):
+                        st.session_state["scoring_weight_rows"] = [
+                            r for r in weight_rows if r["id"] != rid
+                        ]
+                        st.session_state.pop(name_key, None)
+                        st.session_state.pop(pct_key, None)
+                        st.rerun()
+                else:
+                    c_act.caption("Required")
+
+            if st.button("+ Add Scoring Category", key="add_scoring_category_btn"):
+                new_id = int(st.session_state["next_weight_row_id"])
+                st.session_state["next_weight_row_id"] = new_id + 1
+                st.session_state["scoring_weight_rows"].append(
+                    {"id": new_id, "category_name": "", "weight": None}
+                )
+                st.rerun()
+
+            # Live validation across all dynamic scoring rows
+            row_errors: list[str] = []
+            seen_cat_names: dict[str, str] = {}
+            w_sum = 0.0
+            if len(weight_rows) < 5:
+                row_errors.append(
+                    f"At least 5 scoring categories are required (currently {len(weight_rows)})."
+                )
+
+            for idx, row in enumerate(weight_rows, start=1):
+                cname = " ".join(str(row.get("category_name") or "").split())
+                cweight = row.get("weight")
+                if not cname:
+                    row_errors.append(f"Row {idx}: Category name cannot be empty.")
+                else:
+                    norm_cat = normalize_category_name_key(cname)
+                    if not norm_cat or not any(ch.isalpha() for ch in cname):
+                        row_errors.append(
+                            f"Row {idx}: Category '{cname}' must name a valid competency."
+                        )
+                    elif norm_cat in seen_cat_names:
+                        row_errors.append(
+                            f"Row {idx}: Duplicate category name '{cname}' conflicts with '{seen_cat_names[norm_cat]}'."
+                        )
+                    else:
+                        seen_cat_names[norm_cat] = cname
+
+                if cweight is None:
+                    row_errors.append(
+                        f"Row {idx} ({cname or 'Unnamed'}): Enter a percentage weight."
+                    )
+                else:
+                    w_val = float(cweight)
+                    w_sum += w_val
+                    if w_val <= 0.0:
+                        row_errors.append(
+                            f"Row {idx} ({cname or 'Unnamed'}): Weight must be greater than 0% (got {w_val:g}%)."
+                        )
+                    elif w_val > 100.0:
+                        row_errors.append(
+                            f"Row {idx} ({cname or 'Unnamed'}): Weight cannot exceed 100% (got {w_val:g}%)."
+                        )
+
+            w_sum = round(w_sum, 2)
+            st.markdown(f"**Total Allocated Weight: {w_sum:.2f} / 100%**")
+
+            weights_valid = False
+            if row_errors:
+                for err_msg in row_errors:
+                    st.error(err_msg)
+            if w_sum < 100.0 - 0.01:
+                st.warning(
+                    f"Total weight is below 100%. Remaining percentage: {100.0 - w_sum:.2f}%."
+                )
+            elif w_sum > 100.0 + 0.01:
+                st.error(
+                    f"Total weight exceeds 100% by {w_sum - 100.0:.2f}%."
+                )
+            elif not row_errors and len(weight_rows) >= 5:
+                weights_valid = True
+                st.success("Total allocated weight equals 100.0% — ready for upload.")
 
         uploaded_files = st.file_uploader(
             "Upload Candidate Resumes (PDF, DOCX, DOC — max 20 files per batch)",
@@ -1126,16 +1240,18 @@ def render_step_03_resume_upload(backend_url: str) -> None:
             selected_jd is not None
             and 1 <= len(staged) <= MAX_BATCH_FILES
             and too_many_error is None
-            and abs(w_sum - 100.0) <= 0.01
+            and weights_valid
         )
 
         if st.button("Upload and Process", type="primary", disabled=not can_submit, key="upload_process_btn"):
             weights = {
-                "technical_skills": w_tech,
-                "experience": w_exp,
-                "education": w_edu,
-                "semantic_similarity": w_sem,
-                "projects_and_responsibilities": w_proj,
+                "categories": [
+                    {
+                        "category_name": str(r["category_name"]).strip(),
+                        "weight": float(r["weight"]),
+                    }
+                    for r in st.session_state["scoring_weight_rows"]
+                ]
             }
             with st.spinner(f"Submitting {len(staged)} resume(s) to queue..."):
                 ok, code, body = _upload_batch_api(backend_url, selected_jd, staged, weights)
@@ -1326,26 +1442,44 @@ def render_step_05_ranking(
 
     with st.container(border=True):
         if ranked:
-            rows = [
-                {
+            rows = []
+            for r in ranked:
+                row_dict: dict[str, Any] = {
                     "Rank": r["rank"],
                     "Candidate Name": r.get("candidate_name") or "Not Specified",
                     "Email": r.get("email") or "-",
                     "Match Score (%)": r.get("match_score"),
-                    "Status": r.get("processing_status", "completed").replace("_", " ").title(),
-                    "Matching Skills": ", ".join(r.get("matching_skills", [])),
-                    "Missing Skills": ", ".join(r.get("missing_skills", [])) or "None",
-                    "AI Recommendation": r.get("ai_recommendation"),
-                    "HR Decision": (
-                        r["hr_decision"]["hr_decision"]
-                        if isinstance(r.get("hr_decision"), dict)
-                        else "Pending Review"
-                    ),
-                    "File": r["filename"],
                 }
-                for r in ranked
-            ]
+                for cs in r.get("category_scores") or []:
+                    c_name = cs.get("category_name")
+                    if c_name:
+                        row_dict[f"{c_name} ({cs.get('weight_percentage', 0):g}%)"] = (
+                            f"{cs.get('category_score', round(float(cs.get('raw_ratio', 0)) * 100.0, 1))}% "
+                            f"({cs.get('weighted_score')}/{cs.get('max_score', cs.get('weight_percentage'))})"
+                        )
+                row_dict.update(
+                    {
+                        "Status": r.get("processing_status", "completed").replace("_", " ").title(),
+                        "Matching Skills": ", ".join(r.get("matching_skills", [])),
+                        "Missing Skills": ", ".join(r.get("missing_skills", [])) or "None",
+                        "AI Recommendation": r.get("ai_recommendation"),
+                        "HR Decision": (
+                            r["hr_decision"]["hr_decision"]
+                            if isinstance(r.get("hr_decision"), dict)
+                            else "Pending Review"
+                        ),
+                        "File": r["filename"],
+                    }
+                )
+                rows.append(row_dict)
             st.dataframe(rows, use_container_width=True)
+            st.download_button(
+                "Export Ranked Batch Results (JSON)",
+                data=json.dumps(body, indent=2),
+                file_name=f"ranked_candidates_{batch_id}.json",
+                mime="application/json",
+                key="export_ranked_batch_json",
+            )
         else:
             st.info("No completed candidates match the selected filter yet.")
 
@@ -1424,12 +1558,49 @@ def render_step_06_evaluation(backend_url: str, ranked: list[dict[str, Any]]) ->
         if report.get("skill_coverage_summary"):
             st.info(f"**Skill Coverage:** {report['skill_coverage_summary']}")
 
-        s1, s2, s3, s4, s5 = st.columns(5)
-        s1.metric("Technical Skills", f"{scores['technical_skills_score']} / {scores['weights_used']['technical_skills']}")
-        s2.metric("Experience", f"{scores['experience_score']} / {scores['weights_used']['experience']}")
-        s3.metric("Education", f"{scores['education_score']} / {scores['weights_used']['education']}")
-        s4.metric("Semantic", f"{scores['semantic_similarity_score']} / {scores['weights_used']['semantic_similarity']}")
-        s5.metric("Projects/Resp.", f"{scores['projects_and_responsibilities_score']} / {scores['weights_used']['projects_and_responsibilities']}")
+        cat_scores = scores.get("category_scores") or []
+        if cat_scores:
+            cols = st.columns(min(len(cat_scores), 5))
+            for idx_c, cat_item in enumerate(cat_scores):
+                c_pct = cat_item.get("category_score", round(float(cat_item.get("raw_ratio", 0)) * 100.0, 1))
+                cols[idx_c % len(cols)].metric(
+                    cat_item["category_name"],
+                    f"{cat_item['weighted_score']} / {cat_item.get('max_score', cat_item['weight_percentage'])}",
+                    delta=f"{c_pct}% (Weight {cat_item['weight_percentage']}%)",
+                )
+            st.dataframe(
+                [
+                    {
+                        "Category": c["category_name"],
+                        "Weight (%)": c["weight_percentage"],
+                        "Obtained Score (/100)": c.get("category_score", round(float(c["raw_ratio"]) * 100.0, 1)),
+                        "Weighted Pts": c["weighted_score"],
+                        "Max Pts": c.get("max_score", c["weight_percentage"]),
+                        "Confidence": c.get("confidence_level", "Medium"),
+                        "Matching Evidence": "; ".join(c.get("matching_evidence") or []) or "-",
+                        "Relevant JD Req.": "; ".join(c.get("relevant_jd_requirements") or []) or "-",
+                        "Missing / Weak": "; ".join(c.get("missing_or_weak_evidence") or []) or "None",
+                        "Evaluation Method": c["evaluation_method"],
+                        "Explanation": c.get("explanation", ""),
+                    }
+                    for c in cat_scores
+                ],
+                use_container_width=True,
+            )
+            st.download_button(
+                "Export Candidate Evaluation Report (JSON)",
+                data=json.dumps(rep_body, indent=2),
+                file_name=f"evaluation_{candidate_id}.json",
+                mime="application/json",
+                key=f"export_eval_json_{candidate_id}",
+            )
+        else:
+            s1, s2, s3, s4, s5 = st.columns(5)
+            s1.metric("Technical Skills", f"{scores['technical_skills_score']} / {scores['weights_used']['technical_skills']}")
+            s2.metric("Experience", f"{scores['experience_score']} / {scores['weights_used']['experience']}")
+            s3.metric("Education", f"{scores['education_score']} / {scores['weights_used']['education']}")
+            s4.metric("Semantic", f"{scores['semantic_similarity_score']} / {scores['weights_used']['semantic_similarity']}")
+            s5.metric("Projects/Resp.", f"{scores['projects_and_responsibilities_score']} / {scores['weights_used']['projects_and_responsibilities']}")
 
         st.markdown("**Four-Level Universal Skill Matching & Evidence Breakdown**")
         matched_rows = [
@@ -1630,30 +1801,36 @@ def render_step_07_shortlisting(
             st.success(st.session_state["decision_feedback"])
 
         st.markdown("#### HR Decision Summary")
-        summary_rows = [
-            {
+        summary_rows = []
+        for r in all_selectable:
+            s_row: dict[str, Any] = {
                 "Rank": r.get("rank") if r.get("rank") is not None else "-",
                 "Candidate": r.get("candidate_name") or r["filename"],
                 "AI Score (%)": r.get("match_score") if r.get("match_score") is not None else "Not Evaluated",
-                "AI Recommendation": r.get("ai_recommendation") or "Not Evaluated",
-                "HR Decision": (
-                    r["hr_decision"]["hr_decision"]
-                    if isinstance(r.get("hr_decision"), dict)
-                    else "Pending Review"
-                ),
-                "Manual Override": (
-                    r["hr_decision"]["is_manual_override"]
-                    if isinstance(r.get("hr_decision"), dict)
-                    else False
-                ),
-                "Reason": (
-                    r["hr_decision"].get("override_reason") or "-"
-                    if isinstance(r.get("hr_decision"), dict)
-                    else "-"
-                ),
             }
-            for r in all_selectable
-        ]
+            for cs in r.get("category_scores") or []:
+                s_row[cs["category_name"]] = f"{cs.get('category_score', round(float(cs.get('raw_ratio', 0)) * 100.0, 1))}%"
+            s_row.update(
+                {
+                    "AI Recommendation": r.get("ai_recommendation") or "Not Evaluated",
+                    "HR Decision": (
+                        r["hr_decision"]["hr_decision"]
+                        if isinstance(r.get("hr_decision"), dict)
+                        else "Pending Review"
+                    ),
+                    "Manual Override": (
+                        r["hr_decision"]["is_manual_override"]
+                        if isinstance(r.get("hr_decision"), dict)
+                        else False
+                    ),
+                    "Reason": (
+                        r["hr_decision"].get("override_reason") or "-"
+                        if isinstance(r.get("hr_decision"), dict)
+                        else "-"
+                    ),
+                }
+            )
+            summary_rows.append(s_row)
         st.dataframe(summary_rows, use_container_width=True)
 
 

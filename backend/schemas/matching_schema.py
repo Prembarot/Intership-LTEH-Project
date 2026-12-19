@@ -1,8 +1,21 @@
 """Pydantic schemas for controlled 4-level universal skill matching and Python scoring."""
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+
+def normalize_category_name_key(name: str) -> str:
+    """Normalize a worker-defined category name for deduplication without altering display name."""
+    cleaned = re.sub(r"[^a-z0-9]+", " ", (name or "").strip().lower()).strip()
+    words = []
+    for w in cleaned.split():
+        # Normalize simple plurals (skills -> skill, projects -> project) except short technical terms
+        if len(w) > 4 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        words.append(w)
+    return " ".join(words)
 
 SkillMatchType = Literal[
     "exact",
@@ -84,9 +97,38 @@ class TaxonomyRelationshipSuggestion(BaseModel):
     reason: str = ""
 
 
-class ScoringWeights(BaseModel):
-    """Configurable 6-category weights (must sum to 100.0) for candidate scoring."""
+class DynamicScoringCategory(BaseModel):
+    """Single worker-defined scoring category and weight percentage."""
 
+    category_name: str = Field(..., min_length=1)
+    weight: float = Field(..., gt=0.0, le=100.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned = dict(data)
+            name = cleaned.get("category_name")
+            if isinstance(name, str):
+                cleaned["category_name"] = " ".join(name.split())
+            return cleaned
+        return data
+
+    @model_validator(mode="after")
+    def _check_non_empty_name(self) -> "DynamicScoringCategory":
+        if not self.category_name.strip():
+            raise ValueError("Category name cannot be empty.")
+        if not re.search(r"[a-zA-Z]{2,}", self.category_name):
+            raise ValueError(
+                f"Category name '{self.category_name}' must contain a meaningful competency name."
+            )
+        return self
+
+
+class ScoringWeights(BaseModel):
+    """Dynamic worker-configured scoring weights (minimum 5 categories summing to 100.0%)."""
+
+    categories: list[DynamicScoringCategory] = Field(default_factory=list)
     technical_skills: float = Field(default=40.0, ge=0.0, le=100.0)
     experience: float = Field(default=20.0, ge=0.0, le=100.0)
     education: float = Field(default=10.0, ge=0.0, le=100.0)
@@ -96,24 +138,89 @@ class ScoringWeights(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _support_legacy_five_weights(cls, data: Any) -> Any:
-        """Preserve compatibility when 5-category legacy weights summing to 100 are passed."""
-        if isinstance(data, dict) and "certifications_and_additional" not in data:
-            legacy_keys = (
+    def _normalize_dynamic_and_legacy_inputs(cls, data: Any) -> Any:
+        """Accept dynamic categories list/object or legacy weight mappings and enforce validity."""
+        if isinstance(data, list):
+            data = {"categories": data}
+        if not isinstance(data, dict):
+            return data
+
+        merged = dict(data)
+        if "categories" in merged:
+            raw_cats = merged["categories"]
+            if not isinstance(raw_cats, list):
+                raise ValueError("Scoring categories must be provided as a list.")
+            if len(raw_cats) < 5:
+                raise ValueError(
+                    f"At least 5 scoring categories are required (received {len(raw_cats)})."
+                )
+            # Zero legacy defaults internally when pure dynamic categories govern scoring
+            for k in (
                 "technical_skills",
                 "experience",
                 "education",
                 "semantic_similarity",
                 "projects_and_responsibilities",
-            )
-            if any(k in data for k in legacy_keys):
-                merged = dict(data)
-                merged["certifications_and_additional"] = 0.0
-                return merged
-        return data
+                "certifications_and_additional",
+            ):
+                merged.setdefault(k, 0.0)
+            return merged
+
+        legacy_keys = (
+            "technical_skills",
+            "experience",
+            "education",
+            "semantic_similarity",
+            "projects_and_responsibilities",
+            "certifications_and_additional",
+        )
+        # If worker passed custom key->weight dict or partial dict, convert/validate cleanly
+        if merged and not any(k in merged for k in legacy_keys):
+            cats = [
+                {"category_name": str(k).strip(), "weight": v}
+                for k, v in merged.items()
+            ]
+            if len(cats) < 5:
+                raise ValueError(
+                    f"At least 5 scoring categories are required (received {len(cats)})."
+                )
+            return {
+                "categories": cats,
+                "technical_skills": 0.0,
+                "experience": 0.0,
+                "education": 0.0,
+                "semantic_similarity": 0.0,
+                "projects_and_responsibilities": 0.0,
+                "certifications_and_additional": 0.0,
+            }
+
+        if any(k in merged for k in legacy_keys) and "certifications_and_additional" not in merged:
+            merged["certifications_and_additional"] = 0.0
+        return merged
 
     @model_validator(mode="after")
     def validate_weights_sum(self) -> "ScoringWeights":
+        if self.categories:
+            if len(self.categories) < 5:
+                raise ValueError(
+                    f"At least 5 scoring categories are required (got {len(self.categories)})."
+                )
+            seen: dict[str, str] = {}
+            total = 0.0
+            for cat in self.categories:
+                key = normalize_category_name_key(cat.category_name)
+                if key in seen:
+                    raise ValueError(
+                        f"Duplicate or conflicting scoring category '{cat.category_name}' conflicts with '{seen[key]}'."
+                    )
+                seen[key] = cat.category_name
+                total += cat.weight
+            if abs(total - 100.0) > 0.01:
+                raise ValueError(
+                    f"Scoring weights must sum to 100.0% (currently {total:.2f}%)."
+                )
+            return self
+
         total = (
             self.technical_skills
             + self.experience
@@ -130,7 +237,7 @@ class ScoringWeights(BaseModel):
 
     @classmethod
     def for_job_category(cls, job_title: str, jd_context: str = "") -> "ScoringWeights":
-        """Select balanced, configurable category weights tailored to department profile."""
+        """Internal programmatic baseline for unit scoring calls when no HTTP weights apply."""
         combined = f"{job_title} {jd_context}".lower()
         if any(k in combined for k in ("safety", "hse", "ehs", "qa", "quality", "audit", "finance", "accountant", "cfa", "nebosh")):
             return cls(
@@ -151,6 +258,97 @@ class ScoringWeights(BaseModel):
                 certifications_and_additional=5.0,
             )
         return cls()
+
+
+CategoryEvaluationStrategy = Literal[
+    "ats_score",
+    "skills_coverage",
+    "mandatory_skills",
+    "preferred_skills",
+    "experience_depth",
+    "relevant_experience",
+    "total_experience",
+    "education_credentials",
+    "semantic_alignment",
+    "projects_execution",
+    "certifications_compliance",
+    "internships",
+    "soft_communication",
+    "soft_leadership",
+    "problem_solving",
+    "research_experience",
+    "project_management",
+    "domain_knowledge",
+    "custom_hybrid_evidence",
+    "ambiguous",
+]
+
+
+class CategoryInterpretationSpec(BaseModel):
+    """Structured interpretation of one worker-defined scoring category against the JD."""
+
+    category_name: str
+    normalized_name: str = ""
+    competency_meaning: str = ""
+    relevant_jd_requirements: list[str] = Field(default_factory=list)
+    resume_evidence_signals: list[str] = Field(default_factory=list)
+    evaluation_strategy: CategoryEvaluationStrategy = "custom_hybrid_evidence"
+    is_ambiguous: bool = False
+    clarification_question: str = ""
+    interpretation_source: Literal["python_semantic", "gemini_interpreted", "jd_fallback"] = "python_semantic"
+
+
+class GeminiCategoryInterpretationList(BaseModel):
+    """Structured Gemini response interpreting unfamiliar worker scoring categories."""
+
+    interpretations: list[CategoryInterpretationSpec] = Field(default_factory=list)
+
+
+class GeminiCustomCategoryEvalItem(BaseModel):
+    """Evidence-grounded Gemini assessment for one custom worker category (capped & validated in Python)."""
+
+    category_name: str
+    obtained_percentage: float = Field(..., ge=0.0, le=100.0)
+    matching_evidence: list[str] = Field(default_factory=list)
+    relevant_jd_requirements: list[str] = Field(default_factory=list)
+    missing_or_weak_evidence: list[str] = Field(default_factory=list)
+    explanation: str = ""
+    confidence_level: Literal["High", "Medium", "Low"] = "Medium"
+
+
+class GeminiCustomCategoryEvalBatch(BaseModel):
+    """Batch structured Gemini response evaluating custom worker categories for a single resume."""
+
+    evaluations: list[GeminiCustomCategoryEvalItem] = Field(default_factory=list)
+
+
+class DynamicCategoryScore(BaseModel):
+    """Evaluated score breakdown for a single worker-configured category."""
+
+    category_name: str
+    normalized_name: str = ""
+    weight_percentage: float = Field(..., ge=0.0, le=100.0)
+    raw_ratio: float = Field(..., ge=0.0, le=1.0)
+    category_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    weighted_score: float = Field(..., ge=0.0, le=100.0)
+    max_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    evaluation_method: str
+    category_interpretation: str = ""
+    matching_evidence: list[str] = Field(default_factory=list)
+    relevant_jd_requirements: list[str] = Field(default_factory=list)
+    missing_or_weak_evidence: list[str] = Field(default_factory=list)
+    explanation: str = ""
+    confidence_level: Literal["High", "Medium", "Low"] = "Medium"
+
+    @model_validator(mode="after")
+    def _populate_derived_fields(self) -> "DynamicCategoryScore":
+        if not self.normalized_name:
+            self.normalized_name = normalize_category_name_key(self.category_name)
+        if self.category_score == 0.0 and self.raw_ratio > 0.0:
+            self.category_score = round(self.raw_ratio * 100.0, 2)
+        if self.max_score == 0.0 and self.weight_percentage > 0.0:
+            self.max_score = self.weight_percentage
+        return self
 
 
 _MATCH_TYPE_TO_CLASSIFICATION: dict[str, MatchClassification] = {
@@ -274,12 +472,13 @@ class SkillMatchingDetails(BaseModel):
 class ComponentScoreBreakdown(BaseModel):
     """Normalized Python-calculated component scores and final weighted total."""
 
-    technical_skills_score: float = Field(..., ge=0.0)
-    experience_score: float = Field(..., ge=0.0)
-    education_score: float = Field(..., ge=0.0)
-    semantic_similarity_score: float = Field(..., ge=0.0)
-    projects_and_responsibilities_score: float = Field(..., ge=0.0)
+    technical_skills_score: float = Field(default=0.0, ge=0.0)
+    experience_score: float = Field(default=0.0, ge=0.0)
+    education_score: float = Field(default=0.0, ge=0.0)
+    semantic_similarity_score: float = Field(default=0.0, ge=0.0)
+    projects_and_responsibilities_score: float = Field(default=0.0, ge=0.0)
     certifications_and_additional_score: float = Field(default=0.0, ge=0.0)
+    category_scores: list[DynamicCategoryScore] = Field(default_factory=list)
     final_match_score: float = Field(..., ge=0.0, le=100.0)
     weights_used: ScoringWeights
     formula_description: str

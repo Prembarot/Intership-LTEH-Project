@@ -444,7 +444,20 @@ def test_pdf_docx_doc_extraction_and_unified_batch_upload(tmp_path: Path) -> Non
         ):
             r_batch = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": approved_jd_str},
+                data={
+                    "approved_jd_json": approved_jd_str,
+                    "scoring_weights_json": json.dumps(
+                        {
+                            "categories": [
+                                {"category_name": "Technical Skills", "weight": 35.0},
+                                {"category_name": "Experience", "weight": 25.0},
+                                {"category_name": "Education", "weight": 10.0},
+                                {"category_name": "Semantic Fit", "weight": 15.0},
+                                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                            ]
+                        }
+                    ),
+                },
                 files=[
                     ("files", ("one.pdf", pdf_bytes, "application/pdf")),
                     ("files", ("two.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
@@ -736,9 +749,20 @@ def test_pymupdf_and_python_docx_cross_format_equivalence_and_20_mixed_batch(tmp
 
         with TestClient(main.app) as client:
             # 21 files -> rejected cleanly
+            valid_w_str = json.dumps(
+                {
+                    "categories": [
+                        {"category_name": "Technical Skills", "weight": 35.0},
+                        {"category_name": "Experience", "weight": 25.0},
+                        {"category_name": "Education", "weight": 10.0},
+                        {"category_name": "Semantic Fit", "weight": 15.0},
+                        {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                    ]
+                }
+            )
             r_21 = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": approved_jd_str},
+                data={"approved_jd_json": approved_jd_str, "scoring_weights_json": valid_w_str},
                 files=mixed_20 + [("files", ("extra_21.pdf", _make_pdf_bytes(["Overflow 21 Python FastAPI " * 4]), "application/pdf"))],
             )
             assert r_21.status_code == 422
@@ -746,7 +770,7 @@ def test_pymupdf_and_python_docx_cross_format_equivalence_and_20_mixed_batch(tmp
             # 20 mixed PDF + DOCX + DOC -> 202 Accepted and all 20 complete & rank
             r_20 = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": approved_jd_str},
+                data={"approved_jd_json": approved_jd_str, "scoring_weights_json": valid_w_str},
                 files=mixed_20,
             )
             assert r_20.status_code == 202, r_20.text

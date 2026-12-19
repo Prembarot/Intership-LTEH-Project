@@ -134,6 +134,8 @@ def _upload_batch_api(
 def _init_state() -> None:
     defaults: dict[str, Any] = {
         "selected_jd": None,
+        "scoring_weight_rows": [{"id": idx, "category_name": "", "weight": None} for idx in range(5)],
+        "next_weight_row_id": 5,
         "staged_pdfs": [],  # list of {"name", "bytes", "size", "sha256"}
         "removed_names": set(),
         "active_batch_id": None,
@@ -242,16 +244,67 @@ def main() -> None:
     # =========================================================================
     st.header("Screen 2 — Upload Candidate Resumes (PDF Batch)")
 
-    with st.expander("Configure Hybrid Scoring Weights (Default: 35 / 25 / 10 / 20 / 10)"):
-        w1, w2, w3, w4, w5 = st.columns(5)
-        w_tech = w1.number_input("Technical Skills %", 0.0, 100.0, 35.0, 1.0)
-        w_exp = w2.number_input("Experience %", 0.0, 100.0, 25.0, 1.0)
-        w_edu = w3.number_input("Education %", 0.0, 100.0, 10.0, 1.0)
-        w_sem = w4.number_input("Semantic %", 0.0, 100.0, 20.0, 1.0)
-        w_proj = w5.number_input("Projects & Resp. %", 0.0, 100.0, 10.0, 1.0)
-        weights_sum = w_tech + w_exp + w_edu + w_sem + w_proj
-        if abs(weights_sum - 100.0) > 0.01:
-            st.error(f"Weights must sum to 100.0 (currently {weights_sum:.1f}).")
+    with st.expander("Configure Hybrid Scoring Weights", expanded=True):
+        weight_rows = st.session_state["scoring_weight_rows"]
+        h1, h2, h3 = st.columns([5, 3, 2])
+        h1.markdown("**Category Name**")
+        h2.markdown("**Weight (%)**")
+        h3.markdown("**Action**")
+        for idx, row in enumerate(weight_rows):
+            rid = row["id"]
+            n_key = f"u_cat_name_{rid}"
+            p_key = f"u_cat_pct_{rid}"
+            st.session_state.setdefault(n_key, row.get("category_name", ""))
+            st.session_state.setdefault(p_key, row.get("weight", None))
+            c_n, c_p, c_a = st.columns([5, 3, 2])
+            row["category_name"] = c_n.text_input(
+                f"Category Name {idx + 1}", placeholder="Enter category name", key=n_key, label_visibility="collapsed"
+            )
+            row["weight"] = c_p.number_input(
+                f"Weight (%) {idx + 1}", step=1.0, placeholder="0.0", key=p_key, label_visibility="collapsed"
+            )
+            if idx >= 5:
+                if c_a.button("Remove", key=f"u_rm_cat_{rid}"):
+                    st.session_state["scoring_weight_rows"] = [r for r in weight_rows if r["id"] != rid]
+                    st.session_state.pop(n_key, None)
+                    st.session_state.pop(p_key, None)
+                    st.rerun()
+            else:
+                c_a.caption("Required")
+        if st.button("+ Add Scoring Category", key="u_add_cat_btn"):
+            nid = int(st.session_state["next_weight_row_id"])
+            st.session_state["next_weight_row_id"] = nid + 1
+            st.session_state["scoring_weight_rows"].append({"id": nid, "category_name": "", "weight": None})
+            st.rerun()
+
+        row_errors: list[str] = []
+        seen_names: set[str] = set()
+        weights_sum = 0.0
+        for idx, row in enumerate(weight_rows, start=1):
+            cn = str(row.get("category_name") or "").strip()
+            cw = row.get("weight")
+            if not cn:
+                row_errors.append(f"Row {idx}: Category name cannot be empty.")
+            elif cn.lower() in seen_names:
+                row_errors.append(f"Row {idx}: Duplicate category '{cn}'.")
+            seen_names.add(cn.lower())
+            if cw is None:
+                row_errors.append(f"Row {idx}: Enter weight (%).")
+            else:
+                weights_sum += float(cw)
+                if float(cw) <= 0 or float(cw) > 100:
+                    row_errors.append(f"Row {idx}: Weight must be > 0 and <= 100.")
+        weights_sum = round(weights_sum, 2)
+        st.markdown(f"**Total Allocated Weight: {weights_sum:.2f} / 100%**")
+        for msg in row_errors:
+            st.error(msg)
+        if weights_sum < 100.0 - 0.01:
+            st.warning(f"Remaining percentage: {100.0 - weights_sum:.2f}%")
+        elif weights_sum > 100.0 + 0.01:
+            st.error(f"Exceeds 100% by {weights_sum - 100.0:.2f}%")
+        elif not row_errors and len(weight_rows) >= 5:
+            st.success("Total weight equals 100.0%.")
+        weights_valid = (not row_errors) and len(weight_rows) >= 5 and abs(weights_sum - 100.0) <= 0.01
 
     uploaded_widgets = st.file_uploader(
         "Drag and drop candidate resumes (PDF only, max 20 files per batch)",
@@ -318,16 +371,15 @@ def main() -> None:
         selected_jd is not None
         and 1 <= len(valid_staged) <= MAX_BATCH_FILES
         and not validation_errors
-        and abs(weights_sum - 100.0) <= 0.01
+        and weights_valid
     )
 
     if st.button("Upload and Process", type="primary", disabled=not can_submit):
         weights_payload = {
-            "technical_skills": w_tech,
-            "experience": w_exp,
-            "education": w_edu,
-            "semantic_similarity": w_sem,
-            "projects_and_responsibilities": w_proj,
+            "categories": [
+                {"category_name": str(r["category_name"]).strip(), "weight": float(r["weight"])}
+                for r in st.session_state["scoring_weight_rows"]
+            ]
         }
         with st.spinner(f"Uploading {len(valid_staged)} PDF(s) to queue..."):
             ok, code, body = _upload_batch_api(
@@ -464,12 +516,21 @@ def main() -> None:
         )
         st.caption(scores["formula_description"])
 
-        s1, s2, s3, s4, s5 = st.columns(5)
-        s1.metric("Technical Skills", f"{scores['technical_skills_score']} / {scores['weights_used']['technical_skills']}")
-        s2.metric("Experience", f"{scores['experience_score']} / {scores['weights_used']['experience']}")
-        s3.metric("Education", f"{scores['education_score']} / {scores['weights_used']['education']}")
-        s4.metric("Semantic", f"{scores['semantic_similarity_score']} / {scores['weights_used']['semantic_similarity']}")
-        s5.metric("Projects/Resp.", f"{scores['projects_and_responsibilities_score']} / {scores['weights_used']['projects_and_responsibilities']}")
+        cat_scores = scores.get("category_scores") or []
+        if cat_scores:
+            cols = st.columns(min(len(cat_scores), 5))
+            for idx_c, cat_item in enumerate(cat_scores):
+                cols[idx_c % len(cols)].metric(
+                    cat_item["category_name"],
+                    f"{cat_item['weighted_score']} / {cat_item['weight_percentage']}",
+                )
+        else:
+            s1, s2, s3, s4, s5 = st.columns(5)
+            s1.metric("Technical Skills", f"{scores['technical_skills_score']} / {scores['weights_used']['technical_skills']}")
+            s2.metric("Experience", f"{scores['experience_score']} / {scores['weights_used']['experience']}")
+            s3.metric("Education", f"{scores['education_score']} / {scores['weights_used']['education']}")
+            s4.metric("Semantic", f"{scores['semantic_similarity_score']} / {scores['weights_used']['semantic_similarity']}")
+            s5.metric("Projects/Resp.", f"{scores['projects_and_responsibilities_score']} / {scores['weights_used']['projects_and_responsibilities']}")
 
         col_l, col_r = st.columns(2)
         with col_l:

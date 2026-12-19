@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from schemas.matching_schema import (
     ComponentScoreBreakdown,
     ConfidenceIndicators,
+    DynamicCategoryScore,
     ExperienceEvaluationDetails,
     MatchingAnalysis,
     SkillMatchItem,
@@ -125,6 +126,7 @@ class CandidateSummaryItem(BaseModel):
     candidate_name: str | None = None
     email: str | None = None
     match_score: float | None = None
+    category_scores: list[DynamicCategoryScore] = Field(default_factory=list)
     matching_skills: list[str] = Field(default_factory=list)
     missing_skills: list[str] = Field(default_factory=list)
     ai_recommendation: AIRecommendation | Literal["Not Evaluated"] | None = None

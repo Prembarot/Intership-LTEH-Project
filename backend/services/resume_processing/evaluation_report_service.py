@@ -80,17 +80,42 @@ def _build_fallback_narrative(
         gaps.extend(uncertain_desc[:4])
 
     score = matching_analysis.component_scores.final_match_score
+    cat_scores = matching_analysis.component_scores.category_scores
+    if cat_scores:
+        strong_cats = [
+            f"{c.category_name}: {c.category_score}% ({c.weighted_score}/{c.max_score})"
+            for c in cat_scores
+            if c.category_score >= 70.0
+        ]
+        weak_cats = [
+            f"{c.category_name}: {c.category_score}% — {c.missing_or_weak_evidence[0] if c.missing_or_weak_evidence else c.explanation}"
+            for c in cat_scores
+            if c.category_score < 50.0
+        ]
+        for sc in strong_cats[:4]:
+            if sc not in strengths:
+                strengths.append(sc)
+        for wc in weak_cats[:4]:
+            if wc not in gaps:
+                gaps.append(wc)
+
     interp_note = (
         "AI narrative explanation was unavailable; Python deterministic scores and skill evidence are preserved."
         if is_fallback
         else "Deterministic Python evaluation active (on-demand AI explanation not requested)."
     )
+    cat_summary_str = (
+        "; ".join(f"{c.category_name}={c.category_score}%" for c in cat_scores)
+        if cat_scores
+        else ""
+    )
     summary_text = (
-        f"Deterministic Python evaluation score: {score}/100. "
+        f"Overall Evaluation Score: {score}/100"
+        + (f" [{cat_summary_str}]. " if cat_summary_str else ". ")
         + (
             "Gemini narrative explanation could not be generated; numeric scores and extracted resume facts remain intact for HR review."
             if is_fallback
-            else "Detailed Python skills, experience, education, and evidence breakdown ready; HR can optionally request an AI narrative summary."
+            else "Dynamic category scores, evidence breakdown, and extracted resume facts ready; HR can optionally request an AI narrative summary."
         )
     )
 

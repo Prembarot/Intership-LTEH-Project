@@ -163,13 +163,17 @@ class InMemoryResumeQueueService:
         self._audit_trail.clear()
         reset_jd_parse_cache()
         reset_gemini_guardrails()
-        from services.resume_processing.candidate_scoring_service import reset_taxonomy_suggestion_cache
+        from services.resume_processing.candidate_scoring_service import (
+            reset_category_interpretation_cache,
+            reset_taxonomy_suggestion_cache,
+        )
         from services.resume_processing.jd_matching_service import reset_semantic_embedding_cache
         from services.resume_processing.resume_extraction_service import reset_resume_extraction_cache
 
         reset_resume_extraction_cache()
         reset_semantic_embedding_cache()
         reset_taxonomy_suggestion_cache()
+        reset_category_interpretation_cache()
 
     def _get_loop_primitives(self) -> tuple[asyncio.Queue[str], asyncio.Semaphore]:
         """Bind queue and semaphore cleanly to the currently active event loop."""

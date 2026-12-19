@@ -18,6 +18,9 @@ from schemas.upload_schema import (
     JDValidateRequest,
 )
 from services.jd_generation.jd_generator import sanitize_error_message
+from services.resume_processing.candidate_scoring_service import (
+    validate_scoring_categories_for_jd,
+)
 from services.resume_processing.queue_service import QueueError, resume_queue_service
 from services.resume_processing.upload_service import (
     UploadValidationError,
@@ -66,7 +69,7 @@ async def upload_resumes_batch(
     ),
     scoring_weights_json: str | None = Form(
         default=None,
-        description="Optional JSON overriding default scoring weights (must sum to 100).",
+        description="Required worker-configured JSON of >=5 scoring categories summing to 100%.",
     ),
     files: list[UploadFile] = File(
         ...,
@@ -77,19 +80,22 @@ async def upload_resumes_batch(
     try:
         approved_jd = parse_approved_jd_input(approved_jd_json)
 
-        weights = ScoringWeights.for_job_category(
-            approved_jd.job_title,
-            approved_jd.job_summary or approved_jd.job_overview,
-        )
-        if scoring_weights_json and scoring_weights_json.strip():
-            try:
-                raw_weights = json.loads(scoring_weights_json)
-                weights = ScoringWeights.model_validate(raw_weights)
-            except (json.JSONDecodeError, ValidationError) as exc:
-                raise UploadValidationError(
-                    f"Invalid scoring weights configuration: {sanitize_error_message(exc)}",
-                    status_code=422,
-                ) from exc
+        if not scoring_weights_json or not scoring_weights_json.strip():
+            raise UploadValidationError(
+                "Scoring weights configuration is required. Configure at least 5 categories totaling 100% before uploading.",
+                status_code=422,
+            )
+
+        try:
+            raw_weights = json.loads(scoring_weights_json)
+            weights = ScoringWeights.model_validate(raw_weights)
+            if weights.categories:
+                validate_scoring_categories_for_jd(weights, approved_jd)
+        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+            raise UploadValidationError(
+                f"Invalid scoring weights configuration: {sanitize_error_message(exc)}",
+                status_code=422,
+            ) from exc
 
         batch_id, staged_jobs, rejected_files = await validate_and_stage_batch(
             files=files,

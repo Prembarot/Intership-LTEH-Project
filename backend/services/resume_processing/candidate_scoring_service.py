@@ -19,15 +19,20 @@ import math
 import os
 import re
 import time
-from typing import Iterable
+from typing import Any, Iterable
 import unicodedata
 
 from schemas.jd_schema import JobDescription
 from schemas.matching_schema import (
+    CategoryInterpretationSpec,
     ComponentScoreBreakdown,
     ConfidenceIndicators,
+    DynamicCategoryScore,
+    DynamicScoringCategory,
     EvidenceClassification,
     ExperienceEvaluationDetails,
+    GeminiCategoryInterpretationList,
+    GeminiCustomCategoryEvalBatch,
     JDInterpretedRequirements,
     ScoringWeights,
     SkillMatchItem,
@@ -88,6 +93,7 @@ _SKILL_ALIASES: dict[str, str] = {
     "tf": "tensorflow",
     "ml": "machine learning",
     "dl": "deep learning",
+    "ai": "artificial intelligence",
     "nlp": "natural language processing",
     "llm": "large language models",
     "llms": "large language models",
@@ -95,6 +101,11 @@ _SKILL_ALIASES: dict[str, str] = {
     "large language models": "large language models",
     "genai": "generative ai",
     "gen ai": "generative ai",
+    "deeplearning": "deep learning",
+    "datascience": "data science",
+    "dataanalytics": "data analysis",
+    "data analytics": "data analysis",
+    "dbms": "database management",
     "rag": "retrieval augmented generation",
     "retrieval-augmented generation": "retrieval augmented generation",
     "sql server": "microsoft sql server",
@@ -314,6 +325,8 @@ def _build_default_taxonomy() -> dict[str, SkillTaxonomyNode]:
                 "naive bayes",
                 "support vector machines",
                 "svm",
+                "knn",
+                "k-nearest neighbors",
                 "k-means clustering",
                 "k-means",
                 "pca",
@@ -339,6 +352,7 @@ def _build_default_taxonomy() -> dict[str, SkillTaxonomyNode]:
             parent="deep learning",
             subskills=(
                 "convolutional neural networks",
+                "cnn",
                 "recurrent neural networks",
                 "rnn",
                 "lstm",
@@ -722,6 +736,62 @@ def _build_default_taxonomy() -> dict[str, SkillTaxonomyNode]:
             tools=("pandas", "numpy", "scipy", "matplotlib", "seaborn", "power bi", "tableau", "sql", "excel"),
             methodologies=("crisp-dm", "regression analysis", "time series forecasting"),
             contextual_cues=("analyzed large datasets", "built dashboards", "statistical insights", "data pipeline"),
+        ),
+        SkillTaxonomyNode(
+            parent="data analysis",
+            subskills=(
+                "exploratory data analysis",
+                "data visualization",
+                "statistical analysis",
+                "data cleaning",
+                "data wrangling",
+                "reporting",
+            ),
+            tools=("pandas", "numpy", "matplotlib", "seaborn", "sql", "excel", "power bi", "tableau"),
+            related_skills=("data science and analytics", "statistics"),
+            contextual_cues=("analyzed datasets", "built dashboards", "extracted insights"),
+        ),
+        SkillTaxonomyNode(
+            parent="generative ai",
+            subskills=(
+                "large language models",
+                "retrieval augmented generation",
+                "prompt engineering",
+                "fine-tuning llm",
+                "text generation",
+                "agentic workflow",
+                "embeddings",
+            ),
+            tools=("langchain", "llamaindex", "gpt", "gemini", "claude", "hugging face"),
+            related_skills=("natural language processing", "deep learning"),
+            contextual_cues=("llm pipeline", "rag pipeline", "generative models"),
+        ),
+        SkillTaxonomyNode(
+            parent="computer vision",
+            subskills=(
+                "image classification",
+                "object detection",
+                "image segmentation",
+                "image processing",
+                "optical character recognition",
+                "cnn",
+            ),
+            tools=("opencv", "yolo", "pytorch", "tensorflow", "keras"),
+            related_skills=("deep learning", "machine learning"),
+            contextual_cues=("image dataset", "bounding boxes", "video analytics"),
+        ),
+        SkillTaxonomyNode(
+            parent="database management",
+            subskills=(
+                "sql",
+                "database schema design",
+                "relational databases",
+                "query optimization",
+                "indexing",
+                "data modeling",
+            ),
+            tools=("mysql", "postgresql", "sqlite", "microsoft sql server", "oracle sql", "mongodb"),
+            contextual_cues=("managed relational databases", "designed database schemas"),
         ),
         SkillTaxonomyNode(
             parent="software development",
@@ -2393,13 +2463,27 @@ def evaluate_skills_three_level(
         or extracted_resume.extraction_quality.is_empty_extraction
     )
 
-    # Pass 2: Combine Pass 1 direct hits with Taxonomy Subskill -> Fuzzy Spelling -> Contextual evaluation
+    # Pass 2: Combine Pass 1 direct hits with Validated Fuzzy Spelling -> Taxonomy Subskill -> Contextual evaluation
     for skill, is_mandatory in all_jd_items:
         match = direct_results.get(skill)
         suggestion: TaxonomyRelationshipSuggestion | None = None
         uncertain_fuzzy_item: SkillMatchItem | None = None
 
-        # 2a. Check Parent/Subskill taxonomy relationships
+        # 2a. Check Validated Fuzzy Spelling variations (direct equivalent typos take precedence over weak subskills)
+        if match is None:
+            fuzzy_item, is_confirmed = _match_fuzzy_spelling(
+                jd_skill=skill,
+                is_mandatory=is_mandatory,
+                cand_records=cand_records,
+                context_text_lower=context_text_lower,
+                config=config,
+            )
+            if fuzzy_item is not None and is_confirmed:
+                match = fuzzy_item
+            elif fuzzy_item is not None:
+                uncertain_fuzzy_item = fuzzy_item
+
+        # 2b. Check Parent/Subskill taxonomy relationships
         if match is None:
             subskill_match, adj_note = _match_level3_taxonomy(
                 jd_skill=skill,
@@ -2430,20 +2514,6 @@ def evaluate_skills_three_level(
                 match = subskill_match
                 if adj_note:
                     double_count_notes.append(adj_note)
-
-        # 2b. Check Validated Fuzzy Spelling variations (before broad contextual inference)
-        if match is None:
-            fuzzy_item, is_confirmed = _match_fuzzy_spelling(
-                jd_skill=skill,
-                is_mandatory=is_mandatory,
-                cand_records=cand_records,
-                context_text_lower=context_text_lower,
-                config=config,
-            )
-            if fuzzy_item is not None and is_confirmed:
-                match = fuzzy_item
-            elif fuzzy_item is not None:
-                uncertain_fuzzy_item = fuzzy_item
 
         # 2c. Check Contextual / Semantic evidence
         if match is None:
@@ -2731,10 +2801,62 @@ def _merge_month_intervals(intervals: list[tuple[int, int]]) -> tuple[float, lis
     return round(total_months / 12.0, 1), overlaps
 
 
+def _score_work_entry_jd_relevance(
+    work: Any,
+    approved_jd: JobDescription,
+) -> tuple[float, list[str]]:
+    """Measure meaning-based alignment of a work entry to JD responsibilities, skills, and domain."""
+    jd_skills_norm = {
+        normalize_skill_token(s)
+        for s in (
+            list(approved_jd.technical_skills)
+            + list(approved_jd.mandatory_skills)
+            + list(approved_jd.preferred_skills)
+        )
+        if s and s.strip()
+    }
+    jd_text = " ".join(
+        [approved_jd.job_title, approved_jd.job_overview or "", approved_jd.job_summary or ""]
+        + list(approved_jd.responsibilities)
+    )
+    jd_tokens = _tokenize_keywords(jd_text) | _dynamic_concept_tokens(jd_text)
+
+    work_techs = list(getattr(work, "technologies_used", None) or [])
+    role_text = " ".join(
+        [work.job_title or "", work.company_name or ""]
+        + list(work.responsibilities or [])
+        + work_techs
+    )
+    role_lower = role_text.lower()
+    role_tokens = _tokenize_keywords(role_text) | _dynamic_concept_tokens(role_text)
+
+    matched_techs: list[str] = []
+    for tech in work_techs:
+        if normalize_skill_token(tech) in jd_skills_norm or any(
+            sk in normalize_skill_token(tech) for sk in jd_skills_norm if len(sk) >= 3
+        ):
+            matched_techs.append(tech)
+    for sk in jd_skills_norm:
+        if sk and _phrase_in_text_boundary(sk, role_lower) and sk not in {m.lower() for m in matched_techs}:
+            matched_techs.append(sk)
+
+    overlap = len(jd_tokens & role_tokens)
+    overlap_ratio = overlap / max(min(len(jd_tokens), 12), 1)
+    tech_ratio = len(matched_techs) / max(min(len(jd_skills_norm), 5), 1) if jd_skills_norm else 0.0
+
+    # Combined semantic + technical responsibility relevance (independent of exact job title string!)
+    raw_rel = min(1.0, (0.55 * min(1.0, overlap_ratio * 1.6)) + (0.45 * min(1.0, tech_ratio * 1.4)))
+    if matched_techs and overlap >= 2:
+        raw_rel = max(raw_rel, 0.85)
+    elif matched_techs or overlap >= 2:
+        raw_rel = max(raw_rel, 0.65)
+    return round(raw_rel, 3), matched_techs
+
+
 def evaluate_experience_details(
     approved_jd: JobDescription, extracted_resume: ExtractedResume
 ) -> tuple[float, str, ExperienceEvaluationDetails]:
-    """Score candidate relevant & total experience with overlap deduplication & intern distinction."""
+    """Score candidate relevant & total experience using title-independent meaning & timeline deduplication."""
     req_rel_min, _ = _parse_min_max_years(approved_jd.relevant_experience)
     req_tot_min, _ = _parse_min_max_years(approved_jd.total_experience)
     if req_rel_min is None and req_tot_min is None:
@@ -2755,17 +2877,24 @@ def evaluate_experience_details(
     ft_duration_sum = 0.0
     intern_duration_sum = 0.0
     missing_dates_count = 0
+    weighted_relevant_ft_years = 0.0
+    scored_ft_years = 0.0
 
     for work in extracted_resume.work_experience:
         title_low = (work.job_title or "").lower()
         is_intern = "intern" in title_low or "trainee" in title_low
         role_desc = f"{work.job_title or 'Role'} at {work.company_name or 'Company'}"
+        rel_factor, matched_techs = _score_work_entry_jd_relevance(work, approved_jd)
         if work.duration_years is not None:
-            supporting_evidence.append(f"{role_desc} ({work.duration_years} yrs)")
+            tech_note = f"; aligned skills/duties: {', '.join(matched_techs[:5])}" if matched_techs else ""
+            supporting_evidence.append(f"{role_desc} ({work.duration_years} yrs{tech_note})")
             if is_intern:
                 intern_duration_sum += float(work.duration_years)
             else:
-                ft_duration_sum += float(work.duration_years)
+                dur = float(work.duration_years)
+                ft_duration_sum += dur
+                scored_ft_years += dur
+                weighted_relevant_ft_years += dur * (1.0 if rel_factor >= 0.75 else rel_factor)
         elif work.employment_duration:
             supporting_evidence.append(f"{role_desc} ({work.employment_duration})")
         else:
@@ -2825,15 +2954,21 @@ def evaluate_experience_details(
         )
 
     if cand_rel is None and cand_tot is not None:
-        uncertainty_notes.append(
-            "Relevant years not explicitly separated; estimated conservatively at 85% of total experience."
-        )
+        if scored_ft_years > 0:
+            meaning_ratio = min(1.0, max(0.25, weighted_relevant_ft_years / scored_ft_years))
+            inferred_rel = round(cand_tot * meaning_ratio, 1)
+            uncertainty_notes.append(
+                f"Relevant years inferred via role/responsibility & technology alignment ({round(meaning_ratio * 100)}% relevant across work entries)."
+            )
+        else:
+            inferred_rel = round(cand_tot * 0.85, 1)
+            uncertainty_notes.append(
+                "Relevant years not explicitly separated; estimated conservatively at 85% of total experience."
+            )
+    else:
+        inferred_rel = 0.0
 
-    effective_rel = (
-        cand_rel
-        if cand_rel is not None
-        else (cand_tot * 0.85 if cand_tot is not None else 0.0)
-    )
+    effective_rel = cand_rel if cand_rel is not None else inferred_rel
     effective_tot = cand_tot if cand_tot is not None else effective_rel
 
     rel_score = (
@@ -3033,10 +3168,19 @@ def evaluate_projects_and_responsibilities(
         return 1.0, []
 
     cand_snippets: list[str] = []
+    seen_snippets: set[str] = set()
+
+    def _add_unique_snippet(text: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (text or "").strip())
+        key = cleaned.lower()
+        if cleaned and key not in seen_snippets:
+            seen_snippets.add(key)
+            cand_snippets.append(cleaned)
+
     for work in extracted_resume.work_experience:
         role_head = f"{work.job_title or ''} {work.company_name or ''}".strip()
         for resp in work.responsibilities:
-            cand_snippets.append(f"{role_head}: {resp}".strip(": "))
+            _add_unique_snippet(f"{role_head}: {resp}".strip(": "))
     for proj in extracted_resume.projects:
         techs = ", ".join(proj.technologies_used)
         proj_text = " ".join(
@@ -3045,14 +3189,14 @@ def evaluate_projects_and_responsibilities(
             if p
         )
         if proj_text:
-            cand_snippets.append(proj_text)
+            _add_unique_snippet(proj_text)
     for ev in extracted_resume.skill_evidence:
         ev_type = (ev.evidence_type or "").lower()
         sec_low = (ev.section or "").lower()
         if ev_type in ("project", "demonstrated", "work experience", "contextual") or any(
             k in sec_low for k in ("project", "experience", "intern", "achiev")
         ):
-            cand_snippets.append(f"{ev.original_skill_name} {ev.evidence}".strip())
+            _add_unique_snippet(f"{ev.original_skill_name} {ev.evidence}".strip())
 
     if not cand_snippets:
         return 0.0, []
@@ -3159,6 +3303,1072 @@ def _safe_ratio(value: float) -> float:
     return min(1.0, max(0.0, numeric))
 
 
+_CATEGORY_INTERPRETATION_CACHE: dict[str, CategoryInterpretationSpec] = {}
+
+
+def reset_category_interpretation_cache() -> None:
+    """Clear in-memory Gemini category understanding cache."""
+    _CATEGORY_INTERPRETATION_CACHE.clear()
+
+
+def _extract_resume_evidence_corpus(extracted_resume: ExtractedResume) -> list[tuple[str, str]]:
+    """Collect deduplicated (section, sentence) pairs across all extracted resume sections."""
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(sec: str, txt: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (txt or "").strip())
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            items.append((sec, cleaned))
+
+    for work in extracted_resume.work_experience:
+        hdr = f"{work.job_title or 'Role'} at {work.company_name or 'Company'}"
+        work_techs = list(getattr(work, "technologies_used", None) or [])
+        if work.job_title or work_techs:
+            _add("Work Experience", f"{hdr} ({', '.join(work_techs)})".strip())
+        for resp in work.responsibilities:
+            _add("Work Experience", f"{hdr}: {resp}")
+    for proj in extracted_resume.projects:
+        txt = " — ".join(
+            p for p in (proj.project_name, proj.description, proj.candidate_contribution, ", ".join(proj.technologies_used)) if p
+        )
+        _add("Projects", txt)
+    for ev in extracted_resume.skill_evidence:
+        _add(ev.section or "Skills", f"{ev.original_skill_name}: {ev.evidence}")
+    for s in extracted_resume.soft_skills:
+        _add("Soft Skills", s)
+    for a in extracted_resume.achievements:
+        _add("Achievements", a)
+    for c in extracted_resume.certifications:
+        _add("Certifications", c)
+    for i in extracted_resume.internships:
+        _add("Internships", i)
+    for edu in extracted_resume.education:
+        _add("Education", " ".join(p for p in (edu.degree, edu.specialization, edu.institution) if p))
+    return items
+
+
+def _infer_category_strategy_locally(
+    category_name: str,
+    approved_jd: JobDescription | None = None,
+) -> CategoryInterpretationSpec | None:
+    """Resolve clear HR scoring category meanings locally without restricting valid custom names."""
+    from schemas.matching_schema import normalize_category_name_key
+
+    cleaned = " ".join(category_name.strip().split())
+    norm_name = normalize_category_name_key(cleaned)
+    low = re.sub(r"[^a-z0-9+#.\s-]+", " ", cleaned.lower()).strip()
+
+    def _jd_list_or(fallback: list[str], preferred: list[str] | None = None) -> list[str]:
+        vals = [x for x in (preferred or []) if x]
+        return vals[:6] if vals else fallback
+
+    if re.search(r"\bats\b", low) or any(
+        k in low for k in ("applicant tracking", "resume readability", "resume structure", "resume completeness", "keyword coverage")
+    ):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Evaluate resume parsing integrity, structured section completeness, JD keyword/requirement coverage, and semantic terminology alignment.",
+            relevant_jd_requirements=list((approved_jd.mandatory_skills or approved_jd.technical_skills)[:8]) if approved_jd else ["JD core skills & requirements"],
+            resume_evidence_signals=["Extraction quality & char/page integrity", "Contact/Skills/Experience/Projects/Education completeness", "Matched JD terms"],
+            evaluation_strategy="ats_score",
+            interpretation_source="python_semantic",
+        )
+    if any(k in low for k in ("mandatory skill", "must have", "must-have", "required core")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Coverage and evidence depth of mandatory JD skills.",
+            relevant_jd_requirements=list(approved_jd.mandatory_skills[:8]) if approved_jd else [],
+            resume_evidence_signals=["Skill evidence", "Work & project usage"],
+            evaluation_strategy="mandatory_skills",
+        )
+    if any(k in low for k in ("preferred skill", "nice to have", "nice-to-have", "desirable skill", "bonus skill")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Coverage of preferred or bonus JD skills.",
+            relevant_jd_requirements=list(approved_jd.preferred_skills[:8]) if approved_jd else [],
+            resume_evidence_signals=["Listed & applied preferred tools"],
+            evaluation_strategy="preferred_skills",
+        )
+    if any(k in low for k in ("relevant exp", "role exp", "domain exp")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Relevant years of role-aligned experience.",
+            relevant_jd_requirements=[approved_jd.relevant_experience] if approved_jd and approved_jd.relevant_experience else [],
+            resume_evidence_signals=["Work experience durations & aligned duties"],
+            evaluation_strategy="relevant_experience",
+        )
+    if any(k in low for k in ("total exp", "overall exp", "overall tenure")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Total cumulative professional work experience.",
+            relevant_jd_requirements=[approved_jd.total_experience] if approved_jd and approved_jd.total_experience else [],
+            resume_evidence_signals=["Total employment timeline"],
+            evaluation_strategy="total_experience",
+        )
+    if any(k in low for k in ("project management", "program management", "delivery management", "agile management")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Planning, scheduling, stakeholder coordination, delivery ownership, and milestone execution.",
+            relevant_jd_requirements=list(approved_jd.responsibilities[:5]) if approved_jd else ["Project delivery & coordination"],
+            resume_evidence_signals=["Agile/Scrum", "Timeline/milestone delivery", "Project ownership"],
+            evaluation_strategy="project_management",
+        )
+    if any(k in low for k in ("research", "publication", "thesis", "r&d", "scientific")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Research depth, experimentation, publications, thesis, or R&D prototyping.",
+            relevant_jd_requirements=[approved_jd.job_title] if approved_jd else ["Research & experimentation"],
+            resume_evidence_signals=["Publications", "Experiments", "Thesis", "Prototypes", "Advanced degrees"],
+            evaluation_strategy="research_experience",
+        )
+    if any(k in low for k in ("problem solving", "problem-solving", "analytical", "critical thinking", "troubleshooting", "debugging")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Analytical reasoning, debugging, optimization, root-cause analysis, and technical problem resolution.",
+            relevant_jd_requirements=list(approved_jd.responsibilities[:5]) if approved_jd else ["Complex technical problem solving"],
+            resume_evidence_signals=["Optimization metrics", "Root cause fixes", "Algorithm design", "System troubleshooting"],
+            evaluation_strategy="problem_solving",
+        )
+    if any(k in low for k in ("leadership", "mentoring", "people management", "team lead", "ownership")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Team management, mentoring, technical ownership, decision-making, and leading initiatives.",
+            relevant_jd_requirements=list(approved_jd.responsibilities[:5]) if approved_jd else ["Leadership & ownership"],
+            resume_evidence_signals=["Led team", "Mentored peers", "Architected/owned system", "Cross-functional leadership"],
+            evaluation_strategy="soft_leadership",
+        )
+    if any(k in low for k in ("communication", "presentation", "documentation", "stakeholder", "teamwork", "collaboration", "interpersonal", "soft skill")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Written/verbal communication, client/stakeholder interaction, documentation, and teamwork.",
+            relevant_jd_requirements=list(approved_jd.responsibilities[:5]) if approved_jd else ["Stakeholder collaboration & documentation"],
+            resume_evidence_signals=["Client meetings", "Presentations", "Technical docs", "Cross-team collaboration"],
+            evaluation_strategy="soft_communication",
+        )
+    if any(k in low for k in ("domain knowledge", "industry knowledge", "subject matter", "business domain", "ai knowledge", "ml knowledge", "machine learning knowledge")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning=f"Practical and conceptual understanding of the {approved_jd.job_title if approved_jd else 'target role'} domain and core workflows.",
+            relevant_jd_requirements=list((approved_jd.technical_skills + approved_jd.responsibilities)[:6]) if approved_jd else [],
+            resume_evidence_signals=["Domain skills", "Work duties", "Taxonomy subskills", "Relevant projects"],
+            evaluation_strategy="domain_knowledge",
+        )
+    if any(k in low for k in ("technical", "skill", "tech stack", "coding", "programming", "tooling", "framework", "competenc", "technology", "stack")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Technical skill coverage, parent/subskill hierarchy, and practical tool/framework proof.",
+            relevant_jd_requirements=_jd_list_or(["Technical skills"], approved_jd.technical_skills if approved_jd else None),
+            resume_evidence_signals=["Exact/Normalized/Alias/Subskill/Contextual skill matches"],
+            evaluation_strategy="skills_coverage",
+        )
+    if any(k in low for k in ("experience", "tenure", "career", "work history", "seniority", "background", "industry exp")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Meaning-aligned work experience tenure and role responsibilities.",
+            relevant_jd_requirements=[approved_jd.experience] if approved_jd and approved_jd.experience else [],
+            resume_evidence_signals=["Work durations", "Role responsibilities", "Technologies used"],
+            evaluation_strategy="experience_depth",
+        )
+    if any(k in low for k in ("education", "degree", "qualification", "academic", "university", "cgpa", "gpa", "diploma")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Academic degree level and relevant field of study.",
+            relevant_jd_requirements=list(approved_jd.qualifications[:5]) if approved_jd else [],
+            resume_evidence_signals=["Degree & specialization entries"],
+            evaluation_strategy="education_credentials",
+        )
+    if any(k in low for k in ("semantic", "context", "relevance", "overall fit", "role fit", "alignment", "embedding", "similarity", "profile match")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Overall semantic and contextual alignment between candidate profile and JD.",
+            relevant_jd_requirements=[approved_jd.job_overview or approved_jd.job_title] if approved_jd else [],
+            resume_evidence_signals=["Dense vector embeddings / lexical contextual overlap"],
+            evaluation_strategy="semantic_alignment",
+        )
+    if any(k in low for k in ("project", "responsibilit", "hands on", "hands-on", "practical", "portfolio", "deliverable", "duties", "execution")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Practical project execution and alignment with key JD responsibilities.",
+            relevant_jd_requirements=list(approved_jd.responsibilities[:6]) if approved_jd else [],
+            resume_evidence_signals=["Project descriptions", "Work responsibilities", "Technologies deployed"],
+            evaluation_strategy="projects_execution",
+        )
+    if any(k in low for k in ("intern", "trainee", "apprentice")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Internship, co-op, or trainee experience.",
+            relevant_jd_requirements=["Practical internship or industry training"],
+            resume_evidence_signals=["Internship entries"],
+            evaluation_strategy="internships",
+        )
+    if any(k in low for k in ("certif", "license", "standard", "compliance", "hse", "iso", "achievement", "award", "course", "training", "additional")):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning="Certifications, compliance standards, awards, and formal courses.",
+            relevant_jd_requirements=list(approved_jd.qualifications[:4]) if approved_jd else [],
+            resume_evidence_signals=["Certifications & achievements"],
+            evaluation_strategy="certifications_compliance",
+        )
+
+    # Taxonomy or direct JD-domain terms (e.g., "Machine Learning", "Python Programming", "AI", "Cloud Architecture")
+    norm_tok = normalize_skill_token(cleaned)
+    tokens = [
+        t for t in re.findall(r"[a-z0-9+#.-]{2,}", low)
+        if t not in {"and", "the", "for", "with", "category", "score", "knowledge", "experience", "skills"}
+    ]
+    if norm_tok in SKILL_TAXONOMY or norm_tok in _SKILL_ALIASES or any(
+        normalize_skill_token(t) in SKILL_TAXONOMY for t in tokens
+    ):
+        return CategoryInterpretationSpec(
+            category_name=cleaned,
+            normalized_name=norm_name,
+            competency_meaning=f"Candidate mastery and practical evidence in '{cleaned}'.",
+            relevant_jd_requirements=[cleaned],
+            resume_evidence_signals=[f"Skills, work duties, and projects involving {cleaned}"],
+            evaluation_strategy="domain_knowledge",
+        )
+
+    if approved_jd is not None:
+        jd_skill_blob = " ".join(
+            [
+                approved_jd.job_title,
+                " ".join(approved_jd.technical_skills),
+                " ".join(approved_jd.mandatory_skills),
+                " ".join(approved_jd.preferred_skills),
+            ]
+        ).lower()
+        jd_blob = " ".join(
+            [
+                jd_skill_blob,
+                approved_jd.job_overview or "",
+                approved_jd.job_summary or "",
+                " ".join(approved_jd.responsibilities),
+                " ".join(approved_jd.qualifications),
+            ]
+        ).lower()
+        full_tok_phrase = " ".join(tokens).strip()
+        matched_jd_skill = (
+            (norm_tok and _phrase_in_text_boundary(norm_tok, jd_blob))
+            or (full_tok_phrase and _phrase_in_text_boundary(full_tok_phrase, jd_blob))
+            or (len(tokens) == 1 and len(tokens[0]) >= 3 and _phrase_in_text_boundary(tokens[0], jd_skill_blob))
+        )
+        if matched_jd_skill:
+            return CategoryInterpretationSpec(
+                category_name=cleaned,
+                normalized_name=norm_name,
+                competency_meaning=f"JD-aligned competency evaluation for '{cleaned}'.",
+                relevant_jd_requirements=[cleaned],
+                resume_evidence_signals=[f"Direct/contextual proof of {cleaned}"],
+                evaluation_strategy="domain_knowledge",
+            )
+    return None
+
+
+def _is_obviously_cryptic_or_nonsense(category_name: str) -> bool:
+    """Detect non-competency gibberish or ambiguous placeholders when Gemini cannot clarify."""
+    low = category_name.strip().lower()
+    if any(
+        bad in low
+        for bad in (
+            "zodiac",
+            "astrology",
+            "horoscope",
+            "favorite color",
+            "favourite color",
+            "lucky number",
+            "tbd",
+            "unknown",
+            "asdf",
+            "qwerty",
+            "xyz",
+        )
+    ):
+        return True
+    words = re.findall(r"[a-z]{2,}", low)
+    if not words:
+        return True
+    # Single word with no vowels (consonant soup like "xkcd", "mnopq")
+    if len(words) == 1 and not re.search(r"[aeiouy]", words[0]):
+        return True
+    # Multiple nonsense tokens without common English vowels/length
+    if all(len(w) >= 7 and sum(1 for c in w if c in "aeiouy") <= 1 for w in words):
+        return True
+    return False
+
+
+def interpret_scoring_categories(
+    weights: ScoringWeights,
+    approved_jd: JobDescription,
+    *,
+    use_gemini: bool = True,
+) -> list[CategoryInterpretationSpec]:
+    """Understand every worker-configured scoring category via Python semantics + cached Gemini."""
+    from schemas.matching_schema import normalize_category_name_key
+    from services.jd_generation.jd_generator import DEFAULT_GEMINI_MODEL, call_gemini_structured
+
+    if not weights.categories:
+        raise ValueError(
+            "Scoring configuration must define at least 5 explicit categories summing to 100%."
+        )
+
+    model_version = (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    jd_sig = hashlib.sha256(
+        f"{approved_jd.job_title}|{'|'.join(approved_jd.technical_skills)}".encode("utf-8")
+    ).hexdigest()[:12]
+
+    specs_by_idx: dict[int, CategoryInterpretationSpec] = {}
+    unfamiliar_names: list[str] = []
+    unfamiliar_indices: list[int] = []
+
+    for idx, cat in enumerate(weights.categories):
+        local = _infer_category_strategy_locally(cat.category_name, approved_jd)
+        if local is not None:
+            specs_by_idx[idx] = local
+            continue
+
+        norm_key = normalize_category_name_key(cat.category_name)
+        cache_key = f"{model_version}:{jd_sig}:{norm_key}"
+        if cache_key in _CATEGORY_INTERPRETATION_CACHE:
+            cached = _CATEGORY_INTERPRETATION_CACHE[cache_key]
+            specs_by_idx[idx] = cached.model_copy(update={"category_name": cat.category_name})
+        else:
+            unfamiliar_names.append(cat.category_name)
+            unfamiliar_indices.append(idx)
+
+    if unfamiliar_names and use_gemini:
+        try:
+            from prompts.candidate_evaluation_prompt import build_category_interpretation_prompt
+
+            prompt = build_category_interpretation_prompt(unfamiliar_names, approved_jd)
+            raw = call_gemini_structured(
+                prompt=prompt,
+                response_schema=GeminiCategoryInterpretationList,
+                temperature=0.1,
+            )
+            parsed = GeminiCategoryInterpretationList.model_validate(raw)
+            by_norm = {
+                normalize_category_name_key(item.category_name): item
+                for item in parsed.interpretations
+            }
+            for idx, cname in zip(unfamiliar_indices, unfamiliar_names):
+                nk = normalize_category_name_key(cname)
+                item = by_norm.get(nk)
+                if item is not None:
+                    spec = item.model_copy(
+                        update={
+                            "category_name": cname,
+                            "normalized_name": nk,
+                            "interpretation_source": "gemini_interpreted",
+                        }
+                    )
+                    specs_by_idx[idx] = spec
+                    _CATEGORY_INTERPRETATION_CACHE[f"{model_version}:{jd_sig}:{nk}"] = spec
+        except Exception:
+            pass
+
+    # Fallback resolution for any remaining unfamiliar categories without Gemini
+    final_specs: list[CategoryInterpretationSpec] = []
+    ambiguous_msgs: list[str] = []
+    for idx, cat in enumerate(weights.categories):
+        spec = specs_by_idx.get(idx)
+        if spec is None:
+            nk = normalize_category_name_key(cat.category_name)
+            if _is_obviously_cryptic_or_nonsense(cat.category_name):
+                spec = CategoryInterpretationSpec(
+                    category_name=cat.category_name,
+                    normalized_name=nk,
+                    competency_meaning="Ambiguous or unrecognized evaluation metric.",
+                    evaluation_strategy="ambiguous",
+                    is_ambiguous=True,
+                    clarification_question=f"Please clarify what '{cat.category_name}' evaluates or map it to a recruitment competency before scoring.",
+                    interpretation_source="jd_fallback",
+                )
+            else:
+                spec = CategoryInterpretationSpec(
+                    category_name=cat.category_name,
+                    normalized_name=nk,
+                    competency_meaning=f"Custom recruitment criterion '{cat.category_name}' evaluated against {approved_jd.job_title} JD & resume evidence.",
+                    relevant_jd_requirements=list((approved_jd.technical_skills + approved_jd.responsibilities)[:5]),
+                    resume_evidence_signals=[
+                        f"Work responsibilities, projects, achievements, and skills demonstrating '{cat.category_name}'."
+                    ],
+                    evaluation_strategy="custom_hybrid_evidence",
+                    is_ambiguous=False,
+                    interpretation_source="jd_fallback",
+                )
+        if spec.is_ambiguous or spec.evaluation_strategy == "ambiguous":
+            ambiguous_msgs.append(
+                spec.clarification_question
+                or f"Category '{cat.category_name}' is ambiguous; please clarify what competency it should evaluate."
+            )
+        final_specs.append(spec)
+
+    if ambiguous_msgs:
+        raise ValueError("; ".join(ambiguous_msgs))
+    return final_specs
+
+
+def validate_scoring_categories_for_jd(
+    weights: ScoringWeights,
+    approved_jd: JobDescription,
+) -> list[tuple[DynamicScoringCategory, str, str]]:
+    """Interpret & validate worker-configured scoring categories cleanly (no fixed name rejections)."""
+    specs = interpret_scoring_categories(weights, approved_jd, use_gemini=True)
+    return [
+        (cat, spec.evaluation_strategy, spec.competency_meaning or spec.evaluation_strategy)
+        for cat, spec in zip(weights.categories, specs)
+    ]
+
+
+def _evaluate_ats_score(
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    skill_details: SkillMatchingDetails,
+    skill_ratio: float,
+    exp_ratio: float,
+    edu_ratio: float,
+    sem_ratio: float,
+) -> tuple[float, list[str], list[str], list[str], str, str]:
+    """Comprehensive ATS Score: parsing readability (25%) + structure (25%) + JD coverage (35%) + terminology/semantic (15%)."""
+    eq = extracted_resume.extraction_quality
+    readability_base = {"good": 1.0, "partial": 0.72, "scanned_fallback": 0.55, "insufficient": 0.20}.get(
+        eq.extraction_status, 0.70
+    )
+    if eq.char_count < 150 and eq.extraction_status == "good":
+        readability_base = min(readability_base, 0.55)
+    if eq.prompt_injection_detected:
+        readability_base = max(0.30, readability_base - 0.15)
+
+    sections_present = {
+        "Contact Info": bool(extracted_resume.email or extracted_resume.phone),
+        "Skills": bool(extracted_resume.technical_skills or extracted_resume.skill_evidence),
+        "Work Experience": bool(extracted_resume.work_experience or extracted_resume.total_experience is not None),
+        "Projects": bool(extracted_resume.projects),
+        "Education": bool(extracted_resume.education),
+    }
+    present_names = [k for k, v in sections_present.items() if v]
+    missing_sections = [k for k, v in sections_present.items() if not v]
+    structure_ratio = len(present_names) / 5.0
+
+    jd_cov_ratio = min(1.0, max(0.0, 0.65 * _safe_ratio(skill_ratio) + 0.25 * _safe_ratio(exp_ratio) + 0.10 * _safe_ratio(edu_ratio)))
+    term_ratio = min(1.0, max(0.0, 0.50 * _safe_ratio(skill_details.skill_coverage_ratio) + 0.50 * _safe_ratio(sem_ratio)))
+
+    final_ratio = min(
+        1.0,
+        max(0.0, 0.25 * readability_base + 0.25 * structure_ratio + 0.35 * jd_cov_ratio + 0.15 * term_ratio),
+    )
+
+    matching_ev = [
+        f"Parsing status '{eq.extraction_status}' ({eq.char_count} chars, confidence {eq.confidence_score})",
+        f"Sections detected ({len(present_names)}/5): {', '.join(present_names) or 'None'}",
+        f"JD skill coverage: {round(skill_details.skill_coverage_ratio * 100, 1)}% ({len(skill_details.matched_skills)}/{max(len(skill_details.jd_required_skills), 1)} matched)",
+    ]
+    missing_weak: list[str] = []
+    if missing_sections:
+        missing_weak.append(f"Missing ATS sections: {', '.join(missing_sections)}")
+    if skill_details.missing_skills:
+        missing_weak.append(f"Unmatched JD terms: {', '.join(skill_details.missing_skills[:5])}")
+
+    req_list = list((approved_jd.mandatory_skills or approved_jd.technical_skills)[:6])
+    explanation = (
+        f"ATS Score {round(final_ratio * 100, 1)}%: Readability={round(readability_base * 100)}%, "
+        f"Sections={len(present_names)}/5, JD Coverage={round(jd_cov_ratio * 100)}%, "
+        f"Terminology/Semantic={round(term_ratio * 100)}%."
+    )
+    conf = "High" if eq.extraction_status == "good" and not eq.is_empty_extraction else ("Low" if eq.is_empty_extraction else "Medium")
+    return round(final_ratio, 4), matching_ev, req_list, missing_weak, explanation, conf
+
+
+def _evaluate_cue_category(
+    category_name: str,
+    cues: tuple[str, ...],
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    *,
+    baseline_when_empty_jd: float = 0.0,
+) -> tuple[float, list[str], list[str], list[str], str, str]:
+    """Evidence-first evaluator matching intent-specific cues across resume sections without guessing."""
+    corpus = _extract_resume_evidence_corpus(extracted_resume)
+    ev_hits: list[str] = []
+    matched_cues: set[str] = set()
+    for sec, sentence in corpus:
+        low_s = sentence.lower()
+        row_cues = [c for c in cues if _phrase_in_text_boundary(c, low_s) or (len(c) >= 6 and c in low_s)]
+        if row_cues:
+            matched_cues.update(row_cues)
+            ev_hits.append(f"[{sec}] {sentence[:180]}")
+
+    jd_blob = " ".join(
+        [approved_jd.job_title, approved_jd.job_overview or "", approved_jd.job_summary or ""]
+        + list(approved_jd.responsibilities)
+    ).lower()
+    jd_reqs = [c.title() for c in cues if c in jd_blob][:6] or [f"{category_name} aligned with {approved_jd.job_title}"]
+
+    if not ev_hits:
+        return (
+            baseline_when_empty_jd,
+            [],
+            jd_reqs,
+            [f"No explicit resume evidence found for {category_name}."],
+            f"Insufficient resume evidence supporting '{category_name}'.",
+            "Low",
+        )
+
+    distinct_hits = len(matched_cues)
+    work_or_proj_bonus = 0.12 if any(ev.startswith(("[Work Experience]", "[Projects]", "[Achievements]")) for ev in ev_hits) else 0.0
+    raw = min(1.0, 0.35 + (0.14 * distinct_hits) + work_or_proj_bonus)
+    conf = "High" if distinct_hits >= 3 and work_or_proj_bonus > 0 else "Medium"
+    missing_weak = [] if distinct_hits >= 3 else [f"Limited breadth of documented {category_name.lower()} examples (found {distinct_hits} signal(s))."]
+    explanation = f"Found {len(ev_hits)} evidence item(s) across resume demonstrating {', '.join(sorted(matched_cues)[:5])}."
+    return round(raw, 4), ev_hits[:6], jd_reqs, missing_weak, explanation, conf
+
+
+def _evaluate_domain_knowledge_criterion(
+    category_name: str,
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    skill_details: SkillMatchingDetails,
+    skill_ratio: float,
+    proj_ratio: float,
+) -> tuple[float, list[str], list[str], list[str], str, str]:
+    """Evaluate domain knowledge or a specific technical subject category cleanly."""
+    low = category_name.lower()
+    if any(k in low for k in ("domain knowledge", "industry knowledge", "subject matter", "business domain")):
+        ratio = min(1.0, max(0.0, 0.65 * _safe_ratio(skill_ratio) + 0.35 * _safe_ratio(proj_ratio)))
+        ev = [f"{m.jd_skill} via {m.resume_skill} ({m.section})" for m in skill_details.matched_skills[:6]]
+        missing = list(skill_details.missing_skills[:5])
+        reqs = list((approved_jd.mandatory_skills or approved_jd.technical_skills)[:6])
+        conf = "High" if len(ev) >= 3 else ("Medium" if ev else "Low")
+        return (
+            round(ratio, 4),
+            ev,
+            reqs,
+            missing,
+            f"Domain alignment based on {len(ev)} matched JD skill(s) and {round(proj_ratio * 100)}% responsibility overlap.",
+            conf,
+        )
+
+    tokens = [
+        t for t in re.findall(r"[a-z0-9+#.-]{2,}", low)
+        if t not in {"and", "or", "for", "with", "the", "skills", "knowledge", "domain"}
+    ]
+    norm_phrase = normalize_skill_token(category_name)
+    corpus = _extract_resume_evidence_corpus(extracted_resume)
+    matched_skills_subset = [
+        m for m in skill_details.matched_skills
+        if norm_phrase in normalize_skill_token(m.jd_skill)
+        or normalize_skill_token(m.jd_skill) in norm_phrase
+        or any(tok in m.jd_skill.lower() for tok in tokens)
+    ]
+    ev_list = [f"{m.jd_skill} -> {m.resume_skill} ({m.section})" for m in matched_skills_subset]
+
+    if matched_skills_subset:
+        avg_s = sum(m.requirement_score / 100.0 for m in matched_skills_subset) / len(matched_skills_subset)
+        return (
+            round(min(1.0, avg_s), 4),
+            ev_list[:6],
+            [category_name],
+            [],
+            f"Evaluated directly against JD-matched skills relevant to '{category_name}'.",
+            "High" if len(ev_list) >= 2 else "Medium",
+        )
+
+    node = SKILL_TAXONOMY.get(norm_phrase)
+    hits: list[str] = []
+    for sec, sent in corpus:
+        sl = sent.lower()
+        if (norm_phrase and _phrase_in_text_boundary(norm_phrase, sl)) or any(
+            _phrase_in_text_boundary(t, sl) for t in tokens
+        ):
+            hits.append(f"[{sec}] {sent[:160]}")
+        elif node is not None:
+            sub_match = [s for s in (node.subskills + node.tools) if _phrase_in_text_boundary(s.lower(), sl)]
+            if sub_match:
+                hits.append(f"[{sec}] {', '.join(sub_match[:3])}: {sent[:120]}")
+
+    if hits:
+        ratio = min(1.0, 0.45 + 0.15 * len(hits))
+        return round(ratio, 4), hits[:6], [category_name], [], f"Found {len(hits)} evidence item(s) for '{category_name}'.", "Medium"
+
+    return (
+        0.0,
+        [],
+        [category_name],
+        [f"No resume evidence found for '{category_name}'."],
+        f"No supporting evidence identified for '{category_name}'.",
+        "Low",
+    )
+
+
+def _evaluate_custom_hybrid_fallback(
+    spec: CategoryInterpretationSpec,
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    skill_details: SkillMatchingDetails,
+) -> tuple[float, list[str], list[str], list[str], str, str]:
+    """Deterministic Python evidence evaluator when custom categories run without Gemini or fail API."""
+    query_terms = [
+        t for t in re.findall(r"[a-z0-9+#.-]{3,}", (spec.category_name + " " + " ".join(spec.resume_evidence_signals)).lower())
+        if t not in _STOPWORDS and t not in {"custom", "category", "criterion", "evidence", "resume", "evaluated", "work", "skills"}
+    ]
+    corpus = _extract_resume_evidence_corpus(extracted_resume)
+    hits: list[str] = []
+    matched_terms: set[str] = set()
+    for sec, sent in corpus:
+        sl = sent.lower()
+        row_t = [t for t in set(query_terms) if _phrase_in_text_boundary(t, sl)]
+        if row_t:
+            matched_terms.update(row_t)
+            hits.append(f"[{sec}] {sent[:160]}")
+
+    if not hits:
+        return (
+            0.0,
+            [],
+            spec.relevant_jd_requirements or [spec.category_name],
+            [f"No explicit evidence found for '{spec.category_name}' in extracted resume."],
+            f"No verifiable resume evidence found for '{spec.category_name}'.",
+            "Low",
+        )
+
+    ratio = min(0.85, 0.30 + 0.12 * len(matched_terms) + (0.10 if len(hits) >= 2 else 0.0))
+    return (
+        round(ratio, 4),
+        hits[:6],
+        spec.relevant_jd_requirements or [spec.category_name],
+        [] if len(hits) >= 3 else [f"Partial evidence only for '{spec.category_name}'."],
+        f"Hybrid Python evidence matched {len(matched_terms)} relevant concept(s) across {len(hits)} resume item(s).",
+        "Medium" if len(hits) >= 2 else "Low",
+    )
+
+
+def _evaluate_custom_categories_hybrid_batch(
+    custom_specs: list[CategoryInterpretationSpec],
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    skill_details: SkillMatchingDetails,
+) -> dict[str, tuple[float, list[str], list[str], list[str], str, str]]:
+    """Evaluate custom categories using Gemini (when available) with strict Python evidence validation."""
+    results: dict[str, tuple[float, list[str], list[str], list[str], str, str]] = {}
+    if not custom_specs:
+        return results
+
+    corpus = _extract_resume_evidence_corpus(extracted_resume)
+    has_any_resume_data = bool(
+        corpus or extracted_resume.technical_skills or extracted_resume.work_experience or extracted_resume.projects
+    )
+    if not has_any_resume_data:
+        for sp in custom_specs:
+            results[sp.category_name] = (
+                0.0,
+                [],
+                sp.relevant_jd_requirements or [sp.category_name],
+                ["Resume contains no extractable evidence."],
+                f"Cannot award points for '{sp.category_name}' because resume extraction is empty.",
+                "Low",
+            )
+        return results
+
+    try:
+        from prompts.candidate_evaluation_prompt import build_custom_category_evaluation_prompt
+        from services.jd_generation.jd_generator import call_gemini_structured
+
+        prompt = build_custom_category_evaluation_prompt(custom_specs, approved_jd, extracted_resume)
+        raw = call_gemini_structured(
+            prompt=prompt,
+            response_schema=GeminiCustomCategoryEvalBatch,
+            temperature=0.1,
+        )
+        parsed = GeminiCustomCategoryEvalBatch.model_validate(raw)
+        by_name = {ev.category_name.strip().lower(): ev for ev in parsed.evaluations}
+        for sp in custom_specs:
+            ev = by_name.get(sp.category_name.strip().lower())
+            if ev is not None:
+                # Guardrail: cap Gemini score if it gave >=80 without citing at least 1 concrete evidence snippet
+                capped_pct = float(ev.obtained_percentage)
+                if not ev.matching_evidence:
+                    capped_pct = min(capped_pct, 35.0)
+                results[sp.category_name] = (
+                    round(min(1.0, max(0.0, capped_pct / 100.0)), 4),
+                    list(ev.matching_evidence[:6]),
+                    list(ev.relevant_jd_requirements[:6] or sp.relevant_jd_requirements),
+                    list(ev.missing_or_weak_evidence[:6]),
+                    ev.explanation or f"Hybrid Gemini+Evidence evaluation for '{sp.category_name}'.",
+                    ev.confidence_level,
+                )
+    except Exception:
+        pass
+
+    for sp in custom_specs:
+        if sp.category_name not in results:
+            results[sp.category_name] = _evaluate_custom_hybrid_fallback(
+                sp, approved_jd, extracted_resume, skill_details
+            )
+    return results
+
+
+def calculate_dynamic_component_scores(
+    *,
+    weights: ScoringWeights,
+    approved_jd: JobDescription,
+    extracted_resume: ExtractedResume,
+    skill_details: SkillMatchingDetails,
+    skill_ratio: float,
+    exp_ratio: float,
+    exp_details: ExperienceEvaluationDetails,
+    edu_ratio: float,
+    edu_summary: str,
+    sem_ratio: float,
+    sem_method: str,
+    proj_ratio: float,
+    proj_matches: list[str],
+    cert_ratio: float,
+    cert_summary: str,
+    notes: list[str],
+) -> ComponentScoreBreakdown:
+    """Compute candidate match score strictly from worker-configured dynamic categories & weights."""
+    specs = interpret_scoring_categories(weights, approved_jd, use_gemini=True)
+
+    mand_items = [m for m in skill_details.requirement_evaluations if m.is_mandatory]
+    mand_ratio = (
+        sum(m.requirement_score / 100.0 for m in mand_items) / len(mand_items)
+        if mand_items
+        else skill_ratio
+    )
+    pref_items = [m for m in skill_details.requirement_evaluations if not m.is_mandatory]
+    pref_ratio = (
+        sum(m.requirement_score / 100.0 for m in pref_items) / len(pref_items)
+        if pref_items
+        else skill_ratio
+    )
+
+    rel_years = exp_details.identified_relevant_experience_years
+    tot_years = exp_details.identified_total_experience_years
+    req_rel_min, _ = _parse_min_max_years(approved_jd.relevant_experience)
+    req_tot_min, _ = _parse_min_max_years(approved_jd.total_experience)
+    rel_exp_ratio = (
+        exp_ratio
+        if req_rel_min is None or req_rel_min <= 0 or rel_years is None
+        else _score_single_experience_axis(rel_years, req_rel_min)
+    )
+    tot_exp_ratio = (
+        exp_ratio
+        if req_tot_min is None or req_tot_min <= 0 or tot_years is None
+        else _score_single_experience_axis(tot_years, req_tot_min)
+    )
+
+    custom_specs = [sp for sp in specs if sp.evaluation_strategy == "custom_hybrid_evidence"]
+    custom_eval_map = _evaluate_custom_categories_hybrid_batch(
+        custom_specs, approved_jd, extracted_resume, skill_details
+    )
+
+    category_scores: list[DynamicCategoryScore] = []
+    family_totals: dict[str, float] = {}
+    formula_parts: list[str] = []
+
+    for cat, spec in zip(weights.categories, specs):
+        strat = spec.evaluation_strategy
+        method_label = spec.competency_meaning or strat.replace("_", " ").title()
+        match_ev: list[str] = []
+        jd_reqs: list[str] = list(spec.relevant_jd_requirements)
+        missing_weak: list[str] = []
+        conf: str = "High"
+
+        if strat == "ats_score":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_ats_score(
+                approved_jd, extracted_resume, skill_details, skill_ratio, exp_ratio, edu_ratio, sem_ratio
+            )
+            method_label = "ATS Readability, Section & JD Coverage Engine"
+        elif strat == "skills_coverage":
+            ratio = _safe_ratio(skill_ratio)
+            match_ev = [f"{m.jd_skill} ({m.match_type}: {m.resume_skill} — {m.requirement_score}%)" for m in skill_details.matched_skills[:8]]
+            missing_weak = list(skill_details.missing_skills[:6])
+            jd_reqs = list(skill_details.jd_required_skills[:8])
+            explanation = f"Skill coverage {round(ratio * 100.0, 1)}% across {len(skill_details.jd_required_skills)} JD requirement(s)."
+            conf = "High" if skill_details.jd_required_skills else "Medium"
+            method_label = "4-Level Universal Skill Matching Engine"
+        elif strat == "mandatory_skills":
+            ratio = _safe_ratio(mand_ratio)
+            match_ev = [f"{m.jd_skill} ({m.resume_skill})" for m in mand_items if m.requirement_score > 0][:8]
+            missing_weak = [m.jd_skill for m in mand_items if m.requirement_score == 0][:6]
+            jd_reqs = [m.jd_skill for m in mand_items][:8]
+            explanation = f"Mandatory skills coverage {round(ratio * 100.0, 1)}%."
+            method_label = "Mandatory Skills Match Evaluator"
+        elif strat == "preferred_skills":
+            ratio = _safe_ratio(pref_ratio)
+            match_ev = [f"{m.jd_skill} ({m.resume_skill})" for m in pref_items if m.requirement_score > 0][:8]
+            missing_weak = [m.jd_skill for m in pref_items if m.requirement_score == 0][:6]
+            jd_reqs = [m.jd_skill for m in pref_items][:8]
+            explanation = f"Preferred skills coverage {round(ratio * 100.0, 1)}%."
+            method_label = "Preferred Skills Match Evaluator"
+        elif strat == "experience_depth":
+            ratio = _safe_ratio(exp_ratio)
+            match_ev = list(exp_details.supporting_evidence[:6])
+            missing_weak = list(exp_details.uncertainty_notes[:4])
+            jd_reqs = [exp_details.required_relevant_experience, exp_details.required_total_experience]
+            explanation = exp_details.uncertainty_notes[0] if exp_details.uncertainty_notes else f"Meaning-aligned experience fit {round(ratio * 100.0, 1)}%."
+            conf = "High" if exp_details.identified_total_experience_years is not None else "Low"
+            method_label = "Meaning-Aligned Experience & Tenure Evaluator"
+        elif strat == "relevant_experience":
+            ratio = _safe_ratio(rel_exp_ratio)
+            match_ev = list(exp_details.supporting_evidence[:5])
+            explanation = f"Relevant experience {rel_years if rel_years is not None else 'N/A'} yrs vs JD {approved_jd.relevant_experience}."
+            conf = "High" if rel_years is not None else "Low"
+            method_label = "Relevant Experience Years Evaluator"
+        elif strat == "total_experience":
+            ratio = _safe_ratio(tot_exp_ratio)
+            match_ev = list(exp_details.supporting_evidence[:5])
+            explanation = f"Total experience {tot_years if tot_years is not None else 'N/A'} yrs vs JD {approved_jd.total_experience}."
+            conf = "High" if tot_years is not None else "Low"
+            method_label = "Total Experience Tenure Evaluator"
+        elif strat == "education_credentials":
+            ratio = _safe_ratio(edu_ratio)
+            match_ev = [
+                " ".join(p for p in (e.degree, e.specialization, e.institution) if p)
+                for e in extracted_resume.education
+            ][:5]
+            if not match_ev:
+                missing_weak = ["No formal education entries extracted from resume."]
+            jd_reqs = list(approved_jd.qualifications[:4])
+            explanation = edu_summary
+            conf = "High" if match_ev else "Low"
+            method_label = "Education & Qualification Alignment Evaluator"
+        elif strat == "semantic_alignment":
+            ratio = _safe_ratio(sem_ratio)
+            match_ev = [f"Semantic method: {sem_method} ({round(ratio * 100.0, 1)}%)"]
+            explanation = f"Semantic similarity ({sem_method}): {round(ratio * 100.0, 1)}%."
+            method_label = "Semantic & Contextual Similarity Engine"
+        elif strat == "projects_execution":
+            ratio = _safe_ratio(proj_ratio)
+            match_ev = [f"Project: {p.project_name} ({', '.join(p.technologies_used)})" for p in extracted_resume.projects[:5]] + list(proj_matches[:3])
+            if not match_ev:
+                missing_weak = ["No matching project or responsibility evidence detected."]
+            jd_reqs = list(approved_jd.responsibilities[:5])
+            explanation = f"Matched {len(proj_matches)}/{max(len(approved_jd.responsibilities), 1)} responsibility area(s)."
+            conf = "High" if extracted_resume.projects else "Medium"
+            method_label = "Project & Responsibility Execution Evaluator"
+        elif strat == "certifications_compliance":
+            ratio = _safe_ratio(cert_ratio)
+            match_ev = list(extracted_resume.certifications[:6]) + list(extracted_resume.achievements[:3])
+            explanation = cert_summary
+            conf = "High" if match_ev else "Medium"
+            method_label = "Certifications, Compliance & Achievements Evaluator"
+        elif strat == "internships":
+            intern_list = list(extracted_resume.internships) + [
+                f"{w.job_title} at {w.company_name or 'Organization'}"
+                for w in extracted_resume.work_experience
+                if w.job_title and "intern" in w.job_title.lower()
+            ]
+            if intern_list:
+                ratio = min(1.0, 0.70 + 0.15 * len(intern_list))
+                match_ev = intern_list[:5]
+                explanation = f"Found {len(intern_list)} internship/trainee entry(ies)."
+            elif (extracted_resume.total_experience or 0.0) >= 2.0:
+                ratio = 0.75
+                match_ev = [f"Full-time tenure: {extracted_resume.total_experience} yrs"]
+                explanation = "Experienced candidate; full-time professional tenure present."
+            else:
+                ratio = 0.20
+                missing_weak = ["No internship or trainee entries found."]
+                explanation = "No internship entries found in candidate resume."
+            method_label = "Internship & Trainee Evidence Evaluator"
+        elif strat == "soft_leadership":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_cue_category(
+                cat.category_name,
+                (
+                    "leadership",
+                    "led",
+                    "mentored",
+                    "mentor",
+                    "managed",
+                    "supervised",
+                    "owned",
+                    "ownership",
+                    "decision",
+                    "stakeholder",
+                    "cross-functional",
+                    "architect",
+                    "team lead",
+                ),
+                approved_jd,
+                extracted_resume,
+                baseline_when_empty_jd=0.15,
+            )
+            method_label = "Leadership & Ownership Evidence Evaluator"
+        elif strat == "soft_communication":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_cue_category(
+                cat.category_name,
+                (
+                    "communication",
+                    "presentation",
+                    "presented",
+                    "documentation",
+                    "documented",
+                    "client",
+                    "stakeholder",
+                    "collaborat",
+                    "teamwork",
+                    "report",
+                    "written",
+                    "verbal",
+                    "interpersonal",
+                ),
+                approved_jd,
+                extracted_resume,
+                baseline_when_empty_jd=0.15,
+            )
+            method_label = "Communication & Collaboration Evidence Evaluator"
+        elif strat == "problem_solving":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_cue_category(
+                cat.category_name,
+                (
+                    "problem solving",
+                    "analytical",
+                    "debug",
+                    "debugging",
+                    "troubleshoot",
+                    "root cause",
+                    "optimized",
+                    "optimize",
+                    "reduced latency",
+                    "algorithm",
+                    "solved",
+                    "design",
+                    "benchmark",
+                ),
+                approved_jd,
+                extracted_resume,
+                baseline_when_empty_jd=0.15,
+            )
+            method_label = "Problem Solving & Analytical Evidence Evaluator"
+        elif strat == "research_experience":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_cue_category(
+                cat.category_name,
+                (
+                    "research",
+                    "published",
+                    "publication",
+                    "paper",
+                    "thesis",
+                    "experiment",
+                    "ablation",
+                    "prototype",
+                    "novel",
+                    "r&d",
+                    "ieee",
+                    "arxiv",
+                    "m.tech",
+                    "ph.d",
+                    "master",
+                ),
+                approved_jd,
+                extracted_resume,
+                baseline_when_empty_jd=0.10,
+            )
+            method_label = "Research & Experimentation Evidence Evaluator"
+        elif strat == "project_management":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_cue_category(
+                cat.category_name,
+                (
+                    "project management",
+                    "agile",
+                    "scrum",
+                    "sprint",
+                    "kanban",
+                    "roadmap",
+                    "milestone",
+                    "timeline",
+                    "budget",
+                    "coordinated",
+                    "planning",
+                    "jira",
+                    "primavera",
+                    "deliverable",
+                ),
+                approved_jd,
+                extracted_resume,
+                baseline_when_empty_jd=0.15,
+            )
+            method_label = "Project Management & Delivery Evaluator"
+        elif strat == "domain_knowledge":
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = _evaluate_domain_knowledge_criterion(
+                cat.category_name, approved_jd, extracted_resume, skill_details, skill_ratio, proj_ratio
+            )
+            method_label = f"Domain Knowledge Criterion Evaluator ({cat.category_name})"
+        else:
+            ratio, match_ev, jd_reqs, missing_weak, explanation, conf = custom_eval_map.get(
+                cat.category_name,
+                (0.0, [], jd_reqs, ["Custom evaluation unavailable."], "Insufficient evidence.", "Low"),
+            )
+            method_label = f"Hybrid Gemini + Evidence Evaluator ({spec.interpretation_source})"
+
+        cat_score_100 = round(_safe_ratio(ratio) * 100.0, 2)
+        weighted = round((cat_score_100 * cat.weight) / 100.0, 2)
+        category_scores.append(
+            DynamicCategoryScore(
+                category_name=cat.category_name,
+                normalized_name=spec.normalized_name,
+                weight_percentage=cat.weight,
+                raw_ratio=round(_safe_ratio(ratio), 4),
+                category_score=cat_score_100,
+                weighted_score=weighted,
+                max_score=cat.weight,
+                evaluation_method=method_label,
+                category_interpretation=spec.competency_meaning,
+                matching_evidence=match_ev,
+                relevant_jd_requirements=[str(r) for r in jd_reqs if r],
+                missing_or_weak_evidence=[str(m) for m in missing_weak if m],
+                explanation=explanation,
+                confidence_level=conf,  # type: ignore[arg-type]
+            )
+        )
+        family_totals[strat] = round(family_totals.get(strat, 0.0) + weighted, 2)
+        formula_parts.append(f"{cat.category_name} ({cat_score_100}% x {cat.weight}% = {weighted}/{cat.weight})")
+
+    final_score = round(min(100.0, max(0.0, sum(c.weighted_score for c in category_scores))), 2)
+    formula = f"Final ({final_score}) = " + " + ".join(formula_parts)
+
+    return ComponentScoreBreakdown(
+        technical_skills_score=family_totals.get("skills_coverage", 0.0)
+        + family_totals.get("mandatory_skills", 0.0)
+        + family_totals.get("preferred_skills", 0.0),
+        experience_score=family_totals.get("experience_depth", 0.0)
+        + family_totals.get("relevant_experience", 0.0)
+        + family_totals.get("total_experience", 0.0),
+        education_score=family_totals.get("education_credentials", 0.0),
+        semantic_similarity_score=family_totals.get("semantic_alignment", 0.0),
+        projects_and_responsibilities_score=family_totals.get("projects_execution", 0.0)
+        + family_totals.get("project_management", 0.0),
+        certifications_and_additional_score=family_totals.get("certifications_compliance", 0.0),
+        category_scores=category_scores,
+        final_match_score=final_score,
+        weights_used=weights,
+        formula_description=formula,
+        scoring_notes=notes,
+    )
+
+
 def calculate_component_scores(
     skill_ratio: float,
     experience_ratio: float,
@@ -3192,6 +4402,26 @@ def calculate_component_scores(
         2,
     )
 
+    legacy_cats = [
+        DynamicCategoryScore(
+            category_name=label,
+            weight_percentage=wt,
+            raw_ratio=round(rt, 4),
+            weighted_score=sc,
+            evaluation_method="Deterministic Python Evaluator",
+            explanation="",
+        )
+        for label, wt, rt, sc in (
+            ("Technical Skills", weights.technical_skills, s_ratio, tech_score),
+            ("Experience", weights.experience, ex_ratio, exp_score),
+            ("Education", weights.education, ed_ratio, edu_score),
+            ("Semantic Similarity", weights.semantic_similarity, sm_ratio, sem_score),
+            ("Projects & Responsibilities", weights.projects_and_responsibilities, pr_ratio, proj_score),
+            ("Certifications & Additional", weights.certifications_and_additional, cert_ratio, cert_score),
+        )
+        if wt > 0
+    ]
+
     formula = (
         f"Final ({final_score}) = Technical ({tech_score}/{weights.technical_skills}) + "
         f"Experience ({exp_score}/{weights.experience}) + "
@@ -3208,6 +4438,7 @@ def calculate_component_scores(
         semantic_similarity_score=sem_score,
         projects_and_responsibilities_score=proj_score,
         certifications_and_additional_score=cert_score,
+        category_scores=legacy_cats,
         final_match_score=final_score,
         weights_used=weights,
         formula_description=formula,
@@ -3239,6 +4470,7 @@ def rank_batch_candidates(
             candidate_name=extracted.candidate_name if extracted else None,
             email=extracted.email if extracted else None,
             match_score=report.overall_matching_score if report else None,
+            category_scores=list(report.component_scores.category_scores) if report else [],
             matching_skills=list(report.matching_skills) if report else [],
             missing_skills=list(report.missing_skills) if report else [],
             ai_recommendation=report.ai_recommendation if report else None,

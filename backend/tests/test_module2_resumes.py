@@ -238,11 +238,22 @@ def clean_queue_state():
 
 def test_upload_validation_rules_and_limits() -> None:
     jd_str = json.dumps(SAMPLE_APPROVED_JD)
+    w_str = json.dumps(
+        {
+            "categories": [
+                {"category_name": "Technical Skills", "weight": 35.0},
+                {"category_name": "Experience", "weight": 25.0},
+                {"category_name": "Education", "weight": 10.0},
+                {"category_name": "Semantic Fit", "weight": 15.0},
+                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+            ]
+        }
+    )
     with TestClient(main.app) as client:
         # 1. Invalid extension (.txt) alone -> 422
         r_ext = client.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": jd_str},
+            data={"approved_jd_json": jd_str, "scoring_weights_json": w_str},
             files=[("files", ("resume.txt", b"hello", "text/plain"))],
         )
         assert r_ext.status_code == 422
@@ -250,7 +261,7 @@ def test_upload_validation_rules_and_limits() -> None:
         # 2. Fake .pdf header alone -> 422
         r_hdr = client.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": jd_str},
+            data={"approved_jd_json": jd_str, "scoring_weights_json": w_str},
             files=[("files", ("fake.pdf", b"not a pdf", "application/pdf"))],
         )
         assert r_hdr.status_code == 422
@@ -258,7 +269,7 @@ def test_upload_validation_rules_and_limits() -> None:
         # 3. Unapproved / draft JD rejected before screening
         r_unapproved = client.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": json.dumps({"status": "draft", "data": SAMPLE_APPROVED_JD})},
+            data={"approved_jd_json": json.dumps({"status": "draft", "data": SAMPLE_APPROVED_JD}), "scoring_weights_json": w_str},
             files=[("files", ("a.pdf", make_text_pdf_bytes(["Candidate: A", "Python SQL " * 10]), "application/pdf"))],
         )
         assert r_unapproved.status_code == 422
@@ -271,7 +282,7 @@ def test_upload_validation_rules_and_limits() -> None:
         ]
         r_21 = client.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": jd_str},
+            data={"approved_jd_json": jd_str, "scoring_weights_json": w_str},
             files=too_many,
         )
         assert r_21.status_code == 422
@@ -287,7 +298,7 @@ def test_upload_validation_rules_and_limits() -> None:
         ):
             r_mixed = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": jd_str},
+                data={"approved_jd_json": jd_str, "scoring_weights_json": w_str},
                 files=[
                     ("files", ("a.pdf", pdf_bytes, "application/pdf")),
                     ("files", ("b.pdf", pdf_bytes, "application/pdf")),
@@ -376,13 +387,24 @@ def test_batch_20_resumes_ranking_and_concurrency_with_mocks() -> None:
         pdf = make_text_pdf_bytes([f"Candidate: Resume {i:02d}", tier, f"Python FastAPI SQL Docker experience batch item {i} " * 4])
         files.append(("files", (f"resume_{i:02d}.pdf", pdf, "application/pdf")))
 
+    w_str = json.dumps(
+        {
+            "categories": [
+                {"category_name": "Technical Skills", "weight": 35.0},
+                {"category_name": "Experience", "weight": 25.0},
+                {"category_name": "Education", "weight": 10.0},
+                {"category_name": "Semantic Fit", "weight": 15.0},
+                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+            ]
+        }
+    )
     with (
         patch("services.resume_processing.resume_processing_service.extract_resume_information", side_effect=_mock_extract_from_pdf),
         patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.82, "mock_embed")),
         patch.object(evaluation_report_service, "call_gemini_structured", side_effect=_mock_gemini_narrative),
     ):
         with TestClient(main.app) as client:
-            up = client.post("/api/v1/resumes/upload", data={"approved_jd_json": jd_str}, files=files)
+            up = client.post("/api/v1/resumes/upload", data={"approved_jd_json": jd_str, "scoring_weights_json": w_str}, files=files)
             assert up.status_code == 202, up.text
             up_data = up.json()
             assert up_data["total_uploaded"] == 20
@@ -421,13 +443,24 @@ def test_partial_failure_retry_and_hr_manual_override() -> None:
         ("files", ("locked.pdf", encrypted, "application/pdf")),
     ]
 
+    w_str = json.dumps(
+        {
+            "categories": [
+                {"category_name": "Technical Skills", "weight": 35.0},
+                {"category_name": "Experience", "weight": 25.0},
+                {"category_name": "Education", "weight": 10.0},
+                {"category_name": "Semantic Fit", "weight": 15.0},
+                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+            ]
+        }
+    )
     with (
         patch("services.resume_processing.resume_processing_service.extract_resume_information", side_effect=_mock_extract_from_pdf),
         patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.75, "mock_embed")),
         patch.object(evaluation_report_service, "call_gemini_structured", side_effect=_mock_gemini_narrative),
     ):
         with TestClient(main.app) as client:
-            up = client.post("/api/v1/resumes/upload", data={"approved_jd_json": jd_str}, files=files)
+            up = client.post("/api/v1/resumes/upload", data={"approved_jd_json": jd_str, "scoring_weights_json": w_str}, files=files)
             assert up.status_code == 202
             batch_id = up.json()["batch_id"]
 
@@ -573,7 +606,24 @@ def test_evaluation_fallback_preserves_python_scores_and_association_guard() -> 
         patch.object(evaluation_report_service, "call_gemini_structured", side_effect=_raise_eval_error),
     ):
         with TestClient(main.app) as client:
-            up = client.post("/api/v1/resumes/upload", data={"approved_jd_json": jd_str}, files=[("files", ("fb.pdf", good_pdf, "application/pdf"))])
+            up = client.post(
+                "/api/v1/resumes/upload",
+                data={
+                    "approved_jd_json": jd_str,
+                    "scoring_weights_json": json.dumps(
+                        {
+                            "categories": [
+                                {"category_name": "Technical Skills", "weight": 35.0},
+                                {"category_name": "Experience", "weight": 25.0},
+                                {"category_name": "Education", "weight": 10.0},
+                                {"category_name": "Semantic Fit", "weight": 15.0},
+                                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                            ]
+                        }
+                    ),
+                },
+                files=[("files", ("fb.pdf", good_pdf, "application/pdf"))],
+            )
             assert up.status_code == 202
             bid = up.json()["batch_id"]
 
@@ -742,7 +792,20 @@ def test_hr_shortlisting_edge_cases_idempotency_and_failed_override() -> None:
     with TestClient(main.app) as client:
         up = client.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": jd_str},
+            data={
+                "approved_jd_json": jd_str,
+                "scoring_weights_json": json.dumps(
+                    {
+                        "categories": [
+                            {"category_name": "Technical Skills", "weight": 35.0},
+                            {"category_name": "Experience", "weight": 25.0},
+                            {"category_name": "Education", "weight": 10.0},
+                            {"category_name": "Semantic Fit", "weight": 15.0},
+                            {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                        ]
+                    }
+                ),
+            },
             files=[("files", ("corrupt.pdf", corrupt, "application/pdf"))],
         )
         assert up.status_code == 202
@@ -1165,7 +1228,20 @@ def test_external_jd_review_confirm_lifecycle_and_resume_matching() -> None:
         ):
             r_up = client.post(
                 "/api/v1/resumes/upload",
-                data={"approved_jd_json": json.dumps(confirmed_jd_for_upload)},
+                data={
+                    "approved_jd_json": json.dumps(confirmed_jd_for_upload),
+                    "scoring_weights_json": json.dumps(
+                        {
+                            "categories": [
+                                {"category_name": "Technical Skills", "weight": 35.0},
+                                {"category_name": "Experience", "weight": 25.0},
+                                {"category_name": "Education", "weight": 10.0},
+                                {"category_name": "Semantic Fit", "weight": 15.0},
+                                {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                            ]
+                        }
+                    ),
+                },
                 files=[("files", ("ananya.pdf", resume_pdf, "application/pdf"))],
             )
             assert r_up.status_code == 202
@@ -1201,3 +1277,519 @@ def test_streamlit_unified_app_renders_five_jd_sources() -> None:
     assert "3. Load Built-in Sample JD" in markdown_text
     assert "4. Upload JD as PDF" in markdown_text
     assert "5. Manually Upload JD JSON" in markdown_text
+
+
+def test_dynamic_worker_scoring_weights_backend_and_streamlit_14_cases() -> None:
+    """Verify all 14 dynamic worker scoring weight requirements across Streamlit and FastAPI."""
+    from streamlit.testing.v1 import AppTest
+
+    app_path = ROOT_DIR / "streamlit_app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=15)
+    at.run()
+    assert not at.exception
+
+    # Case 1: Five empty categories displayed initially (no predefined names or default values)
+    name_inputs = [ti for ti in at.text_input if str(ti.key).startswith("weight_cat_name_")]
+    pct_inputs = [ni for ni in at.number_input if str(ni.key).startswith("weight_cat_pct_")]
+    rm_btns = [b for b in at.button if str(b.key).startswith("rm_weight_row_")]
+    assert len(name_inputs) == 5
+    assert len(pct_inputs) == 5
+    assert len(rm_btns) == 0  # Original 5 rows cannot be removed
+    assert all((ti.value or "") == "" for ti in name_inputs)
+    assert all(ni.value is None for ni in pct_inputs)
+    upload_btn = next(b for b in at.button if b.key == "upload_process_btn")
+    assert upload_btn.disabled is True
+    assert "Total Allocated Weight: 0.00 / 100%" in "\n".join(getattr(m, "value", "") for m in at.markdown)
+    init_err_txt = "\n".join(e.value for e in at.error)
+    assert "Enter a percentage weight" in init_err_txt
+    assert "Category name cannot be empty" in init_err_txt
+
+    # Case 3: Weights totaling 80% -> warning showing remaining 20.00% + button disabled
+    cats_80 = [
+        ("Role Technical Skills", 30.0),
+        ("Relevant Experience", 20.0),
+        ("Education", 10.0),
+        ("Semantic Fit", 10.0),
+        ("Projects", 10.0),
+    ]
+    for i, (nm, wt) in enumerate(cats_80):
+        next(ti for ti in at.text_input if ti.key == f"weight_cat_name_{i}").set_value(nm)
+        next(ni for ni in at.number_input if ni.key == f"weight_cat_pct_{i}").set_value(wt)
+    at.run()
+    assert any("20.00%" in w.value for w in at.warning)
+    assert "Total Allocated Weight: 80.00 / 100%" in "\n".join(getattr(m, "value", "") for m in at.markdown)
+    assert next(b for b in at.button if b.key == "upload_process_btn").disabled is True
+
+    # Case 4: Weights totaling 120% -> error showing exceeds by 20.00% + button disabled
+    next(ni for ni in at.number_input if ni.key == "weight_cat_pct_0").set_value(70.0)
+    at.run()
+    assert any("exceeds 100% by 20.00%" in e.value for e in at.error)
+    assert next(b for b in at.button if b.key == "upload_process_btn").disabled is True
+
+    # Case 8 & 9 & 10 & 11: Empty name, empty pct, zero/negative, duplicate names -> blocked
+    next(ni for ni in at.number_input if ni.key == "weight_cat_pct_0").set_value(-5.0)
+    next(ti for ti in at.text_input if ti.key == "weight_cat_name_1").set_value("Role Technical Skills")  # duplicate!
+    next(ni for ni in at.number_input if ni.key == "weight_cat_pct_2").set_value(0.0)  # zero weight!
+    next(ti for ti in at.text_input if ti.key == "weight_cat_name_3").set_value("")  # empty name!
+    at.run()
+    err_txt = "\n".join(e.value for e in at.error)
+    assert "got -5%" in err_txt
+    assert "got 0%" in err_txt
+    assert "Duplicate category name" in err_txt
+    assert "Category name cannot be empty" in err_txt
+
+    # Case 2: Valid 5 categories summing to 100% -> success message!
+    valid_5 = [
+        ("Mandatory Skills", 35.0),
+        ("Experience", 25.0),
+        ("Education", 10.0),
+        ("Semantic Relevance", 15.0),
+        ("Projects & Responsibilities", 15.0),
+    ]
+    for i, (nm, wt) in enumerate(valid_5):
+        next(ti for ti in at.text_input if ti.key == f"weight_cat_name_{i}").set_value(nm)
+        next(ni for ni in at.number_input if ni.key == f"weight_cat_pct_{i}").set_value(wt)
+    at.run()
+    assert any("equals 100.0%" in s.value for s in at.success)
+
+    # Case 5 & 6: Add 6th and 7th categories cleanly while preserving entered rows, distribute 100%
+    next(b for b in at.button if b.key == "add_scoring_category_btn").click().run()
+    next(b for b in at.button if b.key == "add_scoring_category_btn").click().run()
+    pct_inputs_7 = [ni for ni in at.number_input if str(ni.key).startswith("weight_cat_pct_")]
+    rm_btns_7 = [b for b in at.button if str(b.key).startswith("rm_weight_row_")]
+    assert len(pct_inputs_7) == 7
+    assert len(rm_btns_7) == 2
+    assert next(ti for ti in at.text_input if ti.key == "weight_cat_name_0").value == "Mandatory Skills"
+
+    # Case 7: Remove 7th category -> back to 6 rows cleanly
+    rm_btns_7[-1].click().run()
+    assert len([ni for ni in at.number_input if str(ni.key).startswith("weight_cat_pct_")]) == 6
+
+    # Distribute 100% across all 6 categories (including a custom Soft Skills / Leadership category)
+    next(ni for ni in at.number_input if ni.key == "weight_cat_pct_0").set_value(25.0)
+    next(ti for ti in at.text_input if ti.key == "weight_cat_name_5").set_value("Leadership & Communication")
+    next(ni for ni in at.number_input if ni.key == "weight_cat_pct_5").set_value(10.0)
+    at.run()
+    assert any("equals 100.0%" in s.value for s in at.success)
+
+    # Case 12, 13, 14: Backend independent validation & custom 6-category scoring report
+    jd_str = json.dumps(SAMPLE_APPROVED_JD)
+    good_pdf = make_text_pdf_bytes(["Candidate: Priya Nair", "HIGH_MATCH", "Python FastAPI SQL REST API Leadership " * 5])
+
+    with TestClient(main.app) as client:
+        invalid_payloads = [
+            None,  # omitted
+            "",  # empty
+            json.dumps({"categories": [{"category_name": "Skills", "weight": 100.0}]}),  # <5 categories
+            json.dumps({"categories": [{"category_name": "", "weight": 20.0}] * 5}),  # empty name
+            json.dumps(
+                {
+                    "categories": [
+                        {"category_name": "Skills", "weight": 40.0},
+                        {"category_name": "skills", "weight": 20.0},
+                        {"category_name": "Experience", "weight": 20.0},
+                        {"category_name": "Education", "weight": 10.0},
+                        {"category_name": "Projects", "weight": 10.0},
+                    ]
+                }
+            ),  # duplicate name
+            json.dumps(
+                {
+                    "categories": [
+                        {"category_name": "Skills", "weight": 0.0},
+                        {"category_name": "Experience", "weight": 40.0},
+                        {"category_name": "Education", "weight": 20.0},
+                        {"category_name": "Semantic", "weight": 20.0},
+                        {"category_name": "Projects", "weight": 20.0},
+                    ]
+                }
+            ),  # zero weight
+            json.dumps(
+                {
+                    "categories": [
+                        {"category_name": "Skills", "weight": 30.0},
+                        {"category_name": "Experience", "weight": 20.0},
+                        {"category_name": "Education", "weight": 10.0},
+                        {"category_name": "Semantic", "weight": 10.0},
+                        {"category_name": "Projects", "weight": 10.0},
+                    ]
+                }
+            ),  # sums to 80 != 100
+            json.dumps(
+                {
+                    "categories": [
+                        {"category_name": "Skills", "weight": 30.0},
+                        {"category_name": "Experience", "weight": 20.0},
+                        {"category_name": "Education", "weight": 10.0},
+                        {"category_name": "Semantic", "weight": 10.0},
+                        {"category_name": "Zodiac Sign Astrology", "weight": 30.0},
+                    ]
+                }
+            ),  # unsupported category rejected explicitly
+        ]
+        for bad_w in invalid_payloads:
+            form_d = {"approved_jd_json": jd_str}
+            if bad_w is not None:
+                form_d["scoring_weights_json"] = bad_w
+            r_bad = client.post(
+                "/api/v1/resumes/upload",
+                data=form_d,
+                files=[("files", ("priya.pdf", good_pdf, "application/pdf"))],
+            )
+            assert r_bad.status_code == 422
+
+        # Case 13: Valid 6-category config processes cleanly and returns worker-defined category breakdown!
+        valid_6 = {
+            "categories": [
+                {"category_name": "Core Technical Stack", "weight": 30.0},
+                {"category_name": "Role Experience", "weight": 20.0},
+                {"category_name": "Academic Background", "weight": 10.0},
+                {"category_name": "Contextual Alignment", "weight": 10.0},
+                {"category_name": "Hands-On Projects", "weight": 15.0},
+                {"category_name": "Soft Skills & Leadership", "weight": 15.0},
+            ]
+        }
+        with (
+            patch("services.resume_processing.resume_processing_service.extract_resume_information", side_effect=_mock_extract_from_pdf),
+            patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.85, "mock_embed")),
+        ):
+            r_ok = client.post(
+                "/api/v1/resumes/upload",
+                data={"approved_jd_json": jd_str, "scoring_weights_json": json.dumps(valid_6)},
+                files=[("files", ("priya.pdf", good_pdf, "application/pdf"))],
+            )
+            assert r_ok.status_code == 202
+            bid = r_ok.json()["batch_id"]
+            cand_id = r_ok.json()["jobs"][0]["candidate_id"]
+            import time
+
+            for _ in range(60):
+                st = client.get(f"/api/v1/resumes/batches/{bid}/status").json()
+                if st["is_complete"]:
+                    break
+                time.sleep(0.05)
+            assert st["completed"] == 1
+
+            rep = client.get(f"/api/v1/resumes/candidates/{cand_id}/report").json()["report"]
+            cat_scores = rep["component_scores"]["category_scores"]
+            assert [c["category_name"] for c in cat_scores] == [
+                "Core Technical Stack",
+                "Role Experience",
+                "Academic Background",
+                "Contextual Alignment",
+                "Hands-On Projects",
+                "Soft Skills & Leadership",
+            ]
+            assert sum(c["weight_percentage"] for c in cat_scores) == 100.0
+            assert "Core Technical Stack" in rep["component_scores"]["formula_description"]
+
+
+def test_universal_dynamic_categories_ats_custom_and_ambiguity() -> None:
+    """Verify Part 1 & Part 3: ATS Score, Communication, Leadership, Problem Solving, Domain, Research, PM & custom Gemini categories."""
+    jd = JobDescription.model_validate(SAMPLE_APPROVED_JD)
+    rich_resume = ExtractedResume(
+        candidate_name="Aarav Mehta",
+        email="aarav.mehta@example.com",
+        phone="+91-9876543210",
+        technical_skills=["Python", "FastAPI", "SQL", "REST API", "PostgreSQL"],
+        soft_skills=["Leadership", "Communication", "Problem Solving"],
+        work_experience=[
+            {
+                "job_title": "Senior Backend Engineer",
+                "company_name": "CloudSystems",
+                "duration_years": 5.0,
+                "responsibilities": [
+                    "Led a team of 5 engineers and mentored junior developers on Python and FastAPI.",
+                    "Designed and optimized PostgreSQL database queries, reducing latency by 40% via root cause debugging.",
+                    "Presented technical architecture to enterprise clients and authored API documentation.",
+                    "Coordinated Agile sprint milestones and project planning across teams.",
+                ],
+                "technologies_used": ["Python", "FastAPI", "SQL", "PostgreSQL"],
+            }
+        ],
+        projects=[
+            {
+                "project_name": "Research Prototype on Distributed Caching",
+                "description": "Published internal R&D benchmark experiment and optimization prototype.",
+                "technologies_used": ["Python", "FastAPI"],
+            }
+        ],
+        education=[{"degree": "M.Tech", "specialization": "Computer Science", "institution": "IIT Bombay"}],
+        relevant_experience_years=4.0,
+        total_experience=5.0,
+    )
+    sparse_resume = ExtractedResume(
+        candidate_name="Sparse Candidate",
+        technical_skills=[],
+        work_experience=[],
+        education=[],
+        projects=[],
+    )
+
+    # Test 5+ categories with irregular capitalization & spacing, plus custom Gemini-interpreted category
+    custom_7 = ScoringWeights(
+        categories=[
+            {"category_name": "  ATS   Score ", "weight": 20.0},
+            {"category_name": "communication skills", "weight": 15.0},
+            {"category_name": "LEADERSHIP", "weight": 15.0},
+            {"category_name": "Problem Solving", "weight": 15.0},
+            {"category_name": "Domain Knowledge", "weight": 10.0},
+            {"category_name": "Research Experience", "weight": 10.0},
+            {"category_name": "Code Quality & Review Rigor", "weight": 15.0},
+        ]
+    )
+
+    fake_interp = {
+        "interpretations": [
+            {
+                "category_name": "Code Quality & Review Rigor",
+                "competency_meaning": "Clean code practices, automated testing, and peer review discipline.",
+                "relevant_jd_requirements": ["Write automated unit tests and perform code reviews."],
+                "resume_evidence_signals": ["Mentored peers", "Unit testing", "Code quality"],
+                "evaluation_strategy": "custom_hybrid_evidence",
+                "is_ambiguous": False,
+            }
+        ]
+    }
+    fake_custom_eval = {
+        "evaluations": [
+            {
+                "category_name": "Code Quality & Review Rigor",
+                "obtained_percentage": 80.0,
+                "matching_evidence": ["Mentored junior developers on Python and FastAPI", "Published benchmark experiment"],
+                "relevant_jd_requirements": ["Write automated unit tests and perform code reviews."],
+                "missing_or_weak_evidence": [],
+                "explanation": "Strong code ownership and mentoring evidence demonstrated.",
+                "confidence_level": "High",
+            }
+        ]
+    }
+
+    with (
+        patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.86, "mock_embed")),
+        patch("services.jd_generation.jd_generator.call_gemini_structured", side_effect=[fake_interp, fake_custom_eval]),
+    ):
+        rich_analysis = jd_matching_service.match_resume_to_jd(jd, rich_resume, weights=custom_7)
+        sparse_analysis = jd_matching_service.match_resume_to_jd(jd, sparse_resume, weights=custom_7)
+
+    assert len(rich_analysis.component_scores.category_scores) == 7
+    expected_final = round(
+        sum(c.category_score * c.weight_percentage / 100.0 for c in rich_analysis.component_scores.category_scores),
+        2,
+    )
+    assert abs(rich_analysis.component_scores.final_match_score - expected_final) <= 0.1
+    assert rich_analysis.component_scores.final_match_score > 75.0
+
+    by_name = {c.category_name: c for c in rich_analysis.component_scores.category_scores}
+    assert by_name["ATS Score"].category_score >= 70.0
+    assert by_name["ATS Score"].matching_evidence
+    assert by_name["communication skills"].category_score >= 60.0
+    assert by_name["LEADERSHIP"].category_score >= 60.0
+    assert by_name["Problem Solving"].category_score >= 60.0
+    assert by_name["Code Quality & Review Rigor"].category_score == 80.0
+    assert by_name["Code Quality & Review Rigor"].weighted_score == 12.0
+
+    # Insufficient resume evidence gets proportionally low score and never arbitrary high marks
+    assert sparse_analysis.component_scores.final_match_score < 25.0
+    sparse_by_name = {c.category_name: c for c in sparse_analysis.component_scores.category_scores}
+    assert sparse_by_name["Code Quality & Review Rigor"].category_score == 0.0
+    assert sparse_by_name["LEADERSHIP"].confidence_level == "Low"
+
+
+def test_enhanced_jd_resume_semantic_hierarchy_experience_project_matching() -> None:
+    """Verify Part 2 & Part 6 (14-25): semantic hierarchy, typos, title-independent experience, project-only evidence, dedupe."""
+    ai_jd = JobDescription.model_validate(
+        {
+            **SAMPLE_APPROVED_JD,
+            "job_title": "AI Engineer",
+            "relevant_experience": "3-5 years",
+            "total_experience": "3-6 years",
+            "responsibilities": [
+                "Design and deploy Machine Learning models in Python.",
+                "Build Deep Learning and NLP solutions.",
+            ],
+            "technical_skills": [
+                "Machine Learning",
+                "Deep Learning",
+                "NLP",
+                "Python",
+                "Data Analysis",
+                "Generative AI",
+                "Computer Vision",
+                "Database Management",
+                "TensorFlow",
+            ],
+            "mandatory_skills": [
+                "Machine Learning",
+                "Deep Learning",
+                "NLP",
+                "Python",
+                "Data Analysis",
+                "Generative AI",
+                "Computer Vision",
+                "Database Management",
+                "TensorFlow",
+            ],
+            "preferred_skills": [],
+        }
+    )
+
+    # Skills partially missing from technical_skills list, evidenced via hierarchy, typos, projects, & related frameworks!
+    cand = ExtractedResume(
+        candidate_name="Diya Verma",
+        technical_skills=[
+            "Python Programming",
+            "MachineLearing",  # typo
+            "PyTorch",  # related but non-equivalent to TensorFlow!
+            "JavaScript",  # must NOT match Java; unrelated to AI JD list
+        ],
+        work_experience=[
+            {
+                "job_title": "Applied Modeling & Analytics Engineer",  # differs from 'AI Engineer' title!
+                "company_name": "VisionLabs",
+                "duration_years": 4.0,
+                "responsibilities": [
+                    "Built Supervised Learning and Unsupervised Learning pipelines using Random Forest, SVM, and KNN.",
+                    "Trained CNN, RNN, LSTM networks and deployed Image Classification and Object Detection models.",
+                    "Built Text Classification and Named Entity Recognition (Natural Language Processing) workflows plus LLM, RAG, and Prompt Engineering.",
+                ],
+                "technologies_used": ["Python", "PyTorch", "PostgreSQL"],
+            }
+        ],
+        projects=[
+            {
+                "project_name": "Enterprise Analytics & DB Tool",
+                "description": "Performed data visualization with Pandas and NumPy, plus SQL, MySQL, and PostgreSQL optimization.",
+                "technologies_used": ["Pandas", "NumPy", "MySQL", "PostgreSQL"],
+            },
+            {
+                # Exact duplicate project entry should NOT double-credit or break deduplication!
+                "project_name": "Enterprise Analytics & DB Tool",
+                "description": "Performed data visualization with Pandas and NumPy, plus SQL, MySQL, and PostgreSQL optimization.",
+                "technologies_used": ["Pandas", "NumPy", "MySQL", "PostgreSQL"],
+            },
+        ],
+        education=[{"degree": "B.Tech", "specialization": "Computer Science"}],
+        # relevant_experience_years intentionally omitted -> inferred from meaning/responsibilities!
+        relevant_experience_years=None,
+        total_experience=4.0,
+    )
+
+    with patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.84, "mock_embed")):
+        analysis = jd_matching_service.match_resume_to_jd(ai_jd, cand)
+
+    by_jd = {item.jd_skill: item for item in analysis.skill_matching_details.requirement_evaluations}
+    assert by_jd["Python"].match_type in ("exact", "normalized_text", "alias")
+    assert by_jd["Machine Learning"].match_type in ("fuzzy_spelling", "subskill")
+    assert by_jd["Deep Learning"].match_type in ("subskill", "contextual")
+    assert by_jd["NLP"].match_type in ("alias", "subskill", "contextual")
+    assert by_jd["Data Analysis"].match_type in ("subskill", "contextual")
+    assert by_jd["Generative AI"].match_type in ("subskill", "contextual")
+    assert by_jd["Computer Vision"].match_type in ("subskill", "contextual")
+    assert by_jd["Database Management"].match_type in ("subskill", "contextual")
+    # Related non-equivalent PyTorch vs TensorFlow must NEVER be scored as equivalent 100%!
+    tf_partial = [p for p in analysis.skill_matching_details.partially_matched_skills if p.jd_skill == "TensorFlow"]
+    assert tf_partial
+    assert tf_partial[0].match_type == "partial_related"
+    assert tf_partial[0].requirement_score < 60.0
+    assert by_jd["TensorFlow"].requirement_score == 0.0
+    # Title-independent experience relevance should credit ML Engineer tenure for AI Engineer JD cleanly!
+    assert (analysis.experience_evaluation.identified_relevant_experience_years or 0.0) >= 3.4
+    assert analysis.experience_evaluation.experience_ratio >= 0.85
+
+
+def test_full_workflow_custom_categories_upload_ranking_report_export() -> None:
+    """Verify Part 4 & 6 (26-34): custom categories propagate through Upload -> Queue -> Rank -> Report -> Export & 422 guards."""
+    good_pdf = make_text_pdf_bytes(
+        [
+            "Candidate: Rohan Kapoor",
+            "Email: rohan.kapoor@example.com",
+            "Skills: Python, FastAPI, SQL, REST API, Leadership, Communication",
+            "Experience: 5 years leading Python backend teams and client communication.",
+        ]
+    )
+    jd_str = json.dumps(SAMPLE_APPROVED_JD)
+
+    # Reject ambiguous unresolvable category & conflict duplicates cleanly at API layer
+    conflict_w = {
+        "categories": [
+            {"category_name": "ATS Score", "weight": 20.0},
+            {"category_name": "ats  score", "weight": 20.0},
+            {"category_name": "Communication Skills", "weight": 20.0},
+            {"category_name": "Technical Knowledge", "weight": 20.0},
+            {"category_name": "Experience", "weight": 20.0},
+        ]
+    }
+    ambiguous_w = {
+        "categories": [
+            {"category_name": "ATS Score", "weight": 20.0},
+            {"category_name": "Communication Skills", "weight": 20.0},
+            {"category_name": "Technical Knowledge", "weight": 20.0},
+            {"category_name": "Experience", "weight": 20.0},
+            {"category_name": "Xyzzy Q7 Metric", "weight": 20.0},
+        ]
+    }
+    custom_5 = {
+        "categories": [
+            {"category_name": "ATS Score", "weight": 20.0},
+            {"category_name": "Communication Skills", "weight": 15.0},
+            {"category_name": "Technical Knowledge", "weight": 30.0},
+            {"category_name": "Experience", "weight": 20.0},
+            {"category_name": "Leadership", "weight": 15.0},
+        ]
+    }
+
+    with (
+        patch("services.resume_processing.resume_processing_service.extract_resume_information", side_effect=_mock_extract_from_pdf),
+        patch.object(jd_matching_service, "compute_semantic_similarity", return_value=(0.82, "mock_embed")),
+        TestClient(main.app) as client,
+    ):
+        r_dup = client.post(
+            "/api/v1/resumes/upload",
+            data={"approved_jd_json": jd_str, "scoring_weights_json": json.dumps(conflict_w)},
+            files=[("files", ("rohan.pdf", good_pdf, "application/pdf"))],
+        )
+        assert r_dup.status_code == 422
+
+        r_amb = client.post(
+            "/api/v1/resumes/upload",
+            data={"approved_jd_json": jd_str, "scoring_weights_json": json.dumps(ambiguous_w)},
+            files=[("files", ("rohan.pdf", good_pdf, "application/pdf"))],
+        )
+        assert r_amb.status_code == 422
+        assert "clarify" in r_amb.json()["error"].lower()
+
+        r_ok = client.post(
+            "/api/v1/resumes/upload",
+            data={"approved_jd_json": jd_str, "scoring_weights_json": json.dumps(custom_5)},
+            files=[("files", ("rohan.pdf", good_pdf, "application/pdf"))],
+        )
+        assert r_ok.status_code == 202
+        bid = r_ok.json()["batch_id"]
+        cid = r_ok.json()["jobs"][0]["candidate_id"]
+        import time
+
+        for _ in range(60):
+            st = client.get(f"/api/v1/resumes/batches/{bid}/status").json()
+            if st["is_complete"]:
+                break
+            time.sleep(0.05)
+        assert st["completed"] == 1
+
+        ranked = client.get(f"/api/v1/resumes/batches/{bid}/candidates").json()["ranked_candidates"]
+        assert len(ranked) == 1
+        assert [c["category_name"] for c in ranked[0]["category_scores"]] == [
+            "ATS Score",
+            "Communication Skills",
+            "Technical Knowledge",
+            "Experience",
+            "Leadership",
+        ]
+        rep = client.get(f"/api/v1/resumes/candidates/{cid}/report").json()["report"]
+        assert [c["category_name"] for c in rep["component_scores"]["category_scores"]] == [
+            "ATS Score",
+            "Communication Skills",
+            "Technical Knowledge",
+            "Experience",
+            "Leadership",
+        ]

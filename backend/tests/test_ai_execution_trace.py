@@ -489,7 +489,20 @@ def test_20_resume_mixed_pdf_docx_batch_queue_retries_and_shortlisting(
     ):
         up_res = tc.post(
             "/api/v1/resumes/upload",
-            data={"approved_jd_json": json.dumps(approved_jd_payload)},
+            data={
+                "approved_jd_json": json.dumps(approved_jd_payload),
+                "scoring_weights_json": json.dumps(
+                    {
+                        "categories": [
+                            {"category_name": "Technical Skills", "weight": 40.0},
+                            {"category_name": "Experience", "weight": 20.0},
+                            {"category_name": "Education", "weight": 10.0},
+                            {"category_name": "Semantic Alignment", "weight": 15.0},
+                            {"category_name": "Projects & Responsibilities", "weight": 15.0},
+                        ]
+                    }
+                ),
+            },
             files=files_multipart,
         )
         assert up_res.status_code == 202

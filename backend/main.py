@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from controllers.candidate_controller import router as candidate_router
+from controllers.interview_controller import router as interview_router
 from controllers.jd_controller import router as jd_router
 from controllers.shortlist_controller import router as shortlist_router
 from controllers.upload_controller import router as upload_router
@@ -206,6 +207,9 @@ app.include_router(jd_router)
 app.include_router(upload_router)
 app.include_router(candidate_router)
 app.include_router(shortlist_router)
+
+## Optional Interview Question Generation Router (Module 3)
+app.include_router(interview_router)
 
 ## Optional temporary AI execution trace endpoints (zero-impact when debug module is removed)
 try:

@@ -1833,6 +1833,16 @@ def render_step_07_shortlisting(
             summary_rows.append(s_row)
         st.dataframe(summary_rows, use_container_width=True)
 
+        from interview_assistant_ui import render_interview_assistant_section
+
+        render_interview_assistant_section(
+            backend_url=backend_url,
+            all_selectable=all_selectable,
+            selected_candidate_id=candidate_id,
+            call_api_fn=_call_api,
+            show_api_error_fn=_show_api_error,
+        )
+
 
 # =============================================================================
 # Main Continuous One-Page Workflow Application

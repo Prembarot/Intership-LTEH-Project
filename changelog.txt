@@ -1,0 +1,626 @@
+L&T ENERGY HYDROCARBON - AI-POWERED RECRUITMENT ASSISTANT
+PROJECT CHANGELOG & DEVELOPMENT RECORD
+Note: This file is strictly for standalone documentation and reference.
+It is NOT imported, read, or connected to the application frontend or backend.
+Conventions: Latest updates appear first inside the Changelog Entries section.
+Unverified historical details (e.g., dates prior to initial Git commit 5723ff2)
+are marked explicitly as Unknown / Not Verified.
+
+================================================================================
+SECTION A: PROJECT OVERVIEW
+================================================================================
+Project Name:
+  L&T GenAI Recruitment Assistant (L&T Energy Hydrocarbon - Digital & AI)
+
+Project Purpose:
+  Internal HR-support web application designed to assist internal HR-support
+  workers in generating Job Descriptions (JDs), ingesting and extracting batch
+  candidate resumes (PDF/DOCX/DOC), matching resumes against an approved JD,
+  computing transparent candidate scores, ranking candidates, producing evaluation
+  reports, recording human-in-the-loop HR shortlisting decisions, and optionally
+  generating personalized interview questions for shortlisted candidates.
+
+Main Objectives:
+  - Standardize and accelerate JD creation using Google Gemini with strict
+    input-grounding and worker review/approval gates.
+  - Process up to 20 candidate resumes per batch asynchronously without letting
+    one corrupted, encrypted, empty, or duplicate file block valid resumes.
+  - Provide department-independent JD vs. Resume skill matching across exact,
+    normalized, alias, spelling/fuzzy, taxonomy subskill, contextual, and
+    partial-related levels.
+  - Compute deterministic weighted scores in Python from worker-defined dynamic
+    categories summing to 100%.
+  - Keep HR in final decision-making control (shortlist/reject/review overrides)
+    and restrict optional Interview Question Generation strictly to explicit HR
+    button clicks to control Gemini API token usage.
+
+Technologies & Frameworks Used:
+  - Language: Python (verified virtualenv: Python 3.10.11)
+  - Backend API: FastAPI + Uvicorn + Pydantic + python-multipart + httpx
+  - Frontend Testing/Workflow UI: Streamlit (streamlit_app.py primary continuous
+    workflow; standalone legacy UIs streamlit_test_ui.py, streamlit_upload_test_ui.py)
+  - Document Parsing: pypdf, PyMuPDF (pymupdf), python-docx
+  - Numerical Computation: NumPy
+  - Configuration: python-dotenv (backend/.env, backend/.env.example)
+  - Automated Testing: pytest (127 tests across backend/tests/)
+
+AI Models & APIs Used:
+  - Google Gemini API via official `google-genai` Python SDK
+  - Configurable text/structured generation model (`GEMINI_MODEL` in backend/.env;
+    default `DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"`)
+  - Semantic embedding model (`EMBEDDING_MODEL_NAME = "gemini-embedding-001"` in
+    jd_matching_service.py) with automatic lexical cosine fallback
+
+Overall Architecture:
+  - MVC-inspired modular backend under `backend/`:
+      controllers/ -> schemas/ -> services/ (+ prompts/, workers/, debug/)
+  - In-memory ephemeral session store (`InMemoryResumeQueueService`) + OS temp
+    storage for uploaded files (no database configured).
+  - Shared Gemini wrapper in `backend/services/jd_generation/jd_generator.py`
+    providing structured JSON parsing, exponential backoff retries, timeout
+    handling, local RPM rate limiting, circuit breaker, token usage ledger, and
+    PII-redacted structured logging.
+  - Single-page continuous Streamlit UI (`streamlit_app.py`) organized as Steps
+    01 through 07, plus modular `interview_assistant_ui.py`.
+
+================================================================================
+SECTION B: EXISTING MODULES
+================================================================================
+
+1. JD Generation (Module 1)
+   - Purpose: Recommend role-specific skills and generate, edit, validate, and
+     approve corporate-formatted Job Descriptions.
+   - Main Functionality: Skill recommendations by job title; structured JD
+     generation with mandatory experience/skill/job-type validation and optional
+     auto-inferred qualifications; Markdown rendering/editing sync; approval gate.
+   - Input / Output: Job title, skills, relevant/total experience ranges, job
+     type, optional qualifications -> validated `JobDescription` JSON + Markdown.
+   - Technologies Used: FastAPI (`jd_controller.py`), Pydantic (`jd_schema.py`,
+     `jd_experience.py`, `jd_validators.py`), Gemini structured output
+     (`jd_generator.py`, `jd_parser.py`, `skill_recommender.py`, `jd_prompts.py`).
+   - Current Status: Completed (verified by automated regression tests; live
+     Gemini output depends on valid runtime `GEMINI_API_KEY` and `GEMINI_MODEL`).
+
+2. Resume Upload & External JD Ingestion (Module 2 Intake)
+   - Purpose: Validate and enqueue up to 20 candidate resumes per batch and
+     ingest/validate approved or external JDs (PDF/DOCX/DOC/JSON).
+   - Main Functionality: Extension + binary magic-header verification (`%PDF-`,
+     DOCX ZIP `PK`, DOC OLE2/RTF/text), max size check, SHA-256 duplicate
+     detection, per-file error reporting without rejecting valid batch items,
+     duplicate batch submission guard, and batch worker submission.
+   - Input / Output: Multipart resume files + approved JD JSON + dynamic
+     `ScoringWeights` JSON -> `BatchUploadResponse` with per-job IDs & rejected
+     file details; or uploaded JD files -> normalized `JDParseResponse`.
+   - Technologies Used: FastAPI (`upload_controller.py`), `upload_service.py`,
+     `upload_schema.py`, `queue_service.py`, `resume_processing_worker.py`.
+   - Current Status: Completed.
+
+3. Resume Text Extraction
+   - Purpose: Safely extract selectable text or detect scanned/mixed pages from
+     PDF, DOCX, and DOC files before AI parsing.
+   - Main Functionality: Page-by-page PDF inspection (`text_based`,
+     `scanned_or_image`, `mixed`), encrypted/corrupted/empty file detection, DOCX
+     and legacy DOC extraction, page-count and prompt-injection guardrails, and
+     quality metadata tracking (`ExtractionQualityInfo`).
+   - Input / Output: Temporary file path -> `PDFInspectionResult` with warnings,
+     extraction status, and raw text.
+   - Technologies Used: pypdf, PyMuPDF, python-docx (`resume_extraction_service.py`).
+   - Current Status: Completed.
+
+4. Resume Analysis / Structured Extraction
+   - Purpose: Parse extracted resume text (or scanned PDF bytes) into structured
+     evidence-backed candidate data without fabricating missing fields.
+   - Main Functionality: SHA-256 document-level extraction cache, local
+     section/text compaction, conditional Gemini multimodal/structured extraction,
+     null/empty placeholder normalization, and missing-section flagging.
+   - Input / Output: `PDFInspectionResult` / document bytes -> `ExtractedResume`.
+   - Technologies Used: Google Gemini API via `jd_generator.py`, Pydantic
+     (`resume_schema.py`), `resume_extraction_prompt.py`,
+     `resume_extraction_service.py`.
+   - Current Status: Completed (automated tests run with mocked Gemini calls).
+
+5. JD vs Resume Matching
+   - Purpose: Compare an extracted resume against an approved JD using universal,
+     department-independent skill, experience, education, project, and semantic
+     matching.
+   - Main Functionality: 4-level skill matching (`exact`, `normalized_text`,
+     `alias`, `subskill`, `fuzzy_spelling`, `contextual`, `partial_related`),
+     protected technical tokens (`C`, `C++`, `C#`, `.NET`, etc.), false-positive
+     and anti-double-counting guards, title-independent work-duty relevance
+     weighting, duplicate project deduplication, and conditional Gemini
+     embeddings (`gemini-embedding-001`) with lexical cosine fallback.
+   - Input / Output: `JobDescription` + `ExtractedResume` -> `MatchingAnalysis`.
+   - Technologies Used: Python taxonomy/fuzzy logic (`candidate_scoring_service.py`),
+     NumPy & Gemini embeddings (`jd_matching_service.py`), `matching_schema.py`.
+   - Current Status: Completed.
+
+6. Candidate Scoring
+   - Purpose: Calculate transparent, deterministic candidate match scores using
+     worker-configured scoring categories and weights summing to 100%.
+   - Main Functionality: Dynamic category normalization (`normalize_category_name_key`),
+     intent recognition (standard metrics, `ATS Score`, competency cue
+     categories, JD domain criteria, cached Gemini hybrid custom evaluation),
+     cryptic/nonsense category rejection, and Python weighted score summation
+     (`Final Score = sum(Category Score * Weight / 100)`).
+   - Input / Output: `ScoringWeights` + `MatchingAnalysis` -> `ComponentScoreBreakdown`
+     with per-category `DynamicCategoryScore` details.
+   - Technologies Used: `candidate_scoring_service.py`, `matching_schema.py`,
+     `candidate_evaluation_prompt.py`.
+   - Current Status: Completed (live hybrid Gemini custom category accuracy
+     falls back to keyword matching if live Gemini API is unavailable).
+
+7. Candidate Ranking
+   - Purpose: Rank completed/reviewable candidates in a batch while separating
+     failed/incomplete extractions.
+   - Main Functionality: Sorting by score or candidate name, minimum score
+     filtering, HR decision filtering, category score projection onto
+     `CandidateSummaryItem`, and tie/rank computation.
+   - Input / Output: Batch session records -> `BatchCandidatesResponse`.
+   - Technologies Used: `candidate_scoring_service.py`, `candidate_controller.py`,
+     `report_schema.py`.
+   - Current Status: Completed.
+
+8. HR Evaluation
+   - Purpose: Produce structured, evidence-grounded candidate evaluation reports
+     with deterministic fallback when AI narrative is skipped or fails.
+   - Main Functionality: Combines Python component scores, skill breakdown,
+     confidence indicators, strengths/gaps, extraction diagnostics, and optional
+     on-demand Gemini narrative (`POST .../report/ai-explanation`).
+   - Input / Output: Candidate evaluation artifacts -> `CandidateEvaluationReport`.
+   - Technologies Used: `evaluation_report_service.py`, `candidate_controller.py`,
+     `candidate_evaluation_prompt.py`, `report_schema.py`.
+   - Current Status: Completed (Note: `streamlit_app.py` Step 06 does not yet
+     render a dedicated table for `partially_matched_skills`).
+
+9. HR Shortlisting
+   - Purpose: Enable human-in-the-loop final HR decisions (`Shortlist`, `Reject`,
+     `Keep for Review`) independent of AI recommendations.
+   - Main Functionality: Terminal-state validation, manual override detection,
+     mandatory reason enforcement for failed/un-evaluated resumes, idempotency on
+     unchanged submissions, and session audit logging.
+   - Input / Output: `HRDecisionRequest` -> `HRDecisionRecord`.
+   - Technologies Used: `shortlisting_service.py`, `shortlist_controller.py`,
+     `report_schema.py`, Step 07 of `streamlit_app.py`.
+   - Current Status: Completed.
+
+10. Interview Question Generator (Optional Module 3)
+    - Purpose: Generate personalized, project-prioritized interview questions
+      for HR-shortlisted candidates only upon explicit user action.
+    - Main Functionality: Shortlist enforcement, explicit button trigger,
+      cached GET retrieval (0 Gemini calls), confirmed regeneration with version
+      tracking, concurrent in-flight duplicate request lock (HTTP 409),
+      no-project hallucination guard, simplified HR schema, and clean grouped
+      Streamlit question cards.
+    - Input / Output: `InterviewGenerationRequest` -> `InterviewQuestionsResponse`
+      and status via `InterviewGenerationStatusResponse`.
+    - Technologies Used: `interview_controller.py`, `interview_schema.py`,
+      `interview_prompts.py`, `interview_question_generator.py`,
+      `interview_validators.py`, `question_formatter.py`,
+      `interview_assistant_ui.py`.
+    - Current Status: Completed (verified by 4 dedicated tests with mocked
+      Gemini API + Streamlit AppTest; live unmocked run Not Verified).
+
+11. AI Execution Trace & Developer Monitor (Optional Temporary Debug Module)
+    - Purpose: Provide developer observability into prompts, AI vs. Python stages,
+      token counts, retries, and cache hits while removable cleanly without
+      breaking core logic.
+    - Input / Output: Hook events via `emit_trace_stage` -> debug endpoints
+      `/debug/traces`, `/debug/tokens`, `/debug/toggle` + Streamlit expander.
+    - Technologies Used: `backend/debug/ai_execution_trace.py`,
+      `backend/debug/streamlit_monitor.py`.
+    - Current Status: Completed (optional module; controlled by
+      `AI_EXECUTION_TRACE_ENABLED` in `.env`).
+
+================================================================================
+SECTION C: TECHNICAL CHANGES (CUMULATIVE)
+================================================================================
+- New Modules & Files Added Over Project Evolution:
+  * Module 2 core stack committed in `5723ff2` (controllers, schemas, prompts,
+    services/resume_processing, workers, unified `streamlit_app.py`, debug trace).
+  * Module 3 Interview Assistant added on 2026-12-29:
+    `backend/schemas/interview_schema.py`, `backend/prompts/interview_prompts.py`,
+    `backend/controllers/interview_controller.py`,
+    `backend/services/interview_assistant/{__init__.py,interview_question_generator.py,interview_validators.py,question_formatter.py}`,
+    `interview_assistant_ui.py`, `backend/tests/test_interview_assistant.py`.
+- API Endpoints Added:
+  * Module 1: `/recommend-skills`, `/generate-jd`, `/job-description`, `/approve-jd`.
+  * Module 2: `/api/v1/resumes/upload`, `/batches`, `/batches/{batch_id}/status`,
+    `/batches/{batch_id}/retry`, `/jd/parse-document`, `/jd/parse-pdf`,
+    `/jd/parse-json`, `/jd/validate`, `/batches/{batch_id}/candidates`,
+    `/candidates/{candidate_id}`, `/candidates/{candidate_id}/report`,
+    `/candidates/{candidate_id}/report/ai-explanation`,
+    `/candidates/{candidate_id}/decision`, `/audit-trail`, `/metrics/ai-usage`.
+  * Module 3: `/interview/generate-questions`,
+    `/interview/questions/{candidate_id}`, `/interview/status/{candidate_id}`.
+- Prompt Engineering Changes:
+  * Strict input-grounding in JD generation (`jd_prompts.py`), optional
+    qualification inference, removal of legacy JD sections (`Additional
+    Requirements`, `Location`, `Expected Outcomes`, `Soft Skills`,
+    `qualifications_source`).
+  * Dynamic category interpretation & batch custom evaluation prompts added in
+    `candidate_evaluation_prompt.py`.
+  * Project-prioritized, no-fabrication Interview Question prompt added in
+    `interview_prompts.py`, then simplified on 2026-12-29 to remove
+    `evaluation_objective` and `related_resume_evidence`.
+- Gemini Integration & Cost Optimizations:
+  * Centralized `call_gemini_structured` / `execute_gemini_call` with retries,
+    timeouts, local RPM guard, circuit breaker, PII log scrubbing, and token
+    usage accounting (`jd_generator.py`).
+  * SHA-256 resume extraction cache, embedding vector cache, conditional skip
+    of Gemini embeddings when all JD skills resolve locally (`>= 85%`), default
+    skip of narrative Gemini call during batch queue processing (`include_ai_narrative=False`),
+    cached category interpretations, and explicit-button-only Interview Assistant.
+
+================================================================================
+SECTION D: FEATURE UPDATES
+================================================================================
+1. Module 1 JD Form & Output Redesign:
+   - Replaced keywords with smart skill recommendations (`skill_recommender.py`)
+     plus manual skills; added relevant/total experience pair and job type;
+     removed Location, Additional Requirements, Soft Skills, and Expected Outcomes;
+     made education qualifications optional with role-aware AI suggestions;
+     rendered corporate Markdown JD format (`jd_parser.py`). Status: Completed.
+2. External JD PDF/DOCX/JSON Ingestion:
+   - Enabled Step 03 Resume Upload to parse, normalize, review, and validate
+     uploaded JD PDFs, Word files, and JSON exports (`upload_service.py`,
+     `upload_controller.py`). Status: Completed.
+3. Multi-Format Resume Upload (PDF, DOCX, DOC):
+   - Extended batch upload and extraction services from PDF-only to PDF, DOCX,
+     and legacy DOC with binary header validation. Status: Completed.
+4. Universal Hybrid Skill Matching & Dynamic Category Scoring (`b97ed0e`):
+   - Removed hardcoded scoring category restrictions (supporting arbitrary names
+     like `ATS Score`, `Communication Skills`, `Leadership`, `Domain Knowledge`,
+     and custom qualitative criteria); added 4-level skill normalization, typo
+     matching, cross-department skill taxonomy, title-independent work relevance
+     scoring, and duplicate project deduplication. Status: Completed.
+5. Continuous Single-Page Streamlit Workflow (`streamlit_app.py`):
+   - Merged standalone Module 1 & Module 2 UIs and replaced sidebar navigation
+     with continuous sequential sections (`01` through `07`) plus optional
+     Developer Monitor and JSON export buttons. Status: Completed.
+6. Optional Interview Assistant + Simplified HR Card Display:
+   - Added `/interview/*` backend endpoints and Step 07 UI cards gated behind
+     `Shortlist` decision and explicit clicks; subsequently simplified cards and
+     schema to exclude `Evaluation Objective` and `Resume Evidence`. Status:
+     Completed (automated tests pass; live Gemini output Not Verified).
+
+================================================================================
+SECTION E: BUG FIXES
+================================================================================
+1. HTTP 422 on Custom Scoring Categories (e.g., `"ats score"`):
+   - Root Cause: Closed category resolver `validate_scoring_categories_for_jd` /
+     `resolve_category_evaluator` rejected unknown names with `ValueError`.
+   - Fix: Replaced fixed branches with `interpret_scoring_categories()` and
+     multi-strategy dynamic evaluators (`candidate_scoring_service.py`,
+     `matching_schema.py`), rejecting only cryptic/nonsense strings.
+   - Status: Fixed and verified (`b97ed0e` + 127 passing tests).
+2. `neural networks` Misclassification & Taxonomy Ordering:
+   - Root Cause: `"neural networks"` appeared in `deep learning` `subskills` while
+     existing anti-double-counting tests expected `contextual` when only generic
+     neural network phrasing appeared; fuzzy typo matching also needed priority
+     over partial taxonomy fallback, and `WorkExperienceEntry` lacked
+     `technologies_used` attribute (`getattr` safety needed).
+   - Fix: Kept `"neural networks"` strictly in `contextual_cues`, checked fuzzy
+     matching before taxonomy fallback, used safe `getattr`, and preserved
+     `partial_related` strictly inside `partially_matched_skills`.
+   - Status: Fixed and verified.
+3. Generic JD Prose Hijacking Custom Qualitative Categories:
+   - Root Cause: Single 3-letter words (like `code` or `quality` in JD
+     responsibilities) triggered local `domain_knowledge` fallback instead of
+     routing composite criteria (`"Code Quality & Review Rigor"`) to
+     `custom_hybrid_evidence`.
+   - Fix: Tightened `_infer_category_strategy_locally()` to match full normalized
+     phrases or single-token JD skills against title/skill fields.
+   - Status: Fixed and verified.
+4. Configured Gemini Model Not Found (Historical Runtime Error):
+   - Root Cause: Invalid/unavailable `GEMINI_MODEL` in environment caused HTTP 502
+     `"Configured Gemini model was not found"`.
+   - Fix: Added configurable `.env` `GEMINI_MODEL`, explicit HTTP 502 guidance in
+     `_classify_gemini_api_error()`, and deterministic fallbacks in Module 2.
+   - Status: Error handling implemented; live `gemini-3.5-flash-lite` model
+     availability on active API account Not Verified during automated mock runs.
+5. External JD JSON Validation Error (`Field must be a string`):
+   - Root Cause: Strict JD schema rejected alternate keys, missing optional
+     fields, or varied JSON nesting in externally uploaded JDs.
+   - Fix: Added JSON normalization and parsing helpers in `upload_service.py`
+     (`/api/v1/resumes/jd/parse-json`).
+   - Status: Fixed and verified.
+
+================================================================================
+SECTION F: ARCHITECTURE & WORKFLOW CHANGES
+================================================================================
+- Modular MVC Reorganization (Pre-Git commit `5723ff2`, exact date Unknown):
+  Split monolithic files into `controllers/`, `schemas/`, `prompts/`,
+  `services/{jd_generation,resume_processing}/`, `workers/`, and later added
+  `services/interview_assistant/`.
+- Queue & Session Storage:
+  In-process asyncio worker queue (`InMemoryResumeQueueService`) with bounded
+  concurrency (`RESUME_QUEUE_CONCURRENCY`), retry budgets, and ephemeral
+  in-memory candidate/interview caches (zero external DB).
+- AI Execution Pipeline:
+  1. Worker generates/edits/approves JD (or uploads external JD) -> Gemini
+     only on `/recommend-skills`, `/generate-jd`, `/jd/parse-pdf` (scanned).
+  2. Worker configures >=5 dynamic scoring categories (=100%) and uploads <=20
+     resumes -> upfront category interpretation cached per JD+model.
+  3. Queue workers inspect text/OCR needs -> extract resume -> run deterministic
+     4-level matching + conditional embeddings -> compute weighted Python scores
+     (plus hybrid custom criteria evaluation) -> save deterministic report.
+  4. HR ranks, inspects evaluation (with optional on-demand Gemini narrative),
+     records Shortlist/Reject/Review decision.
+  5. Optional Step 07 Interview Assistant checks cached questions via `GET` and
+     invokes Gemini via `POST` strictly when HR clicks the button.
+
+================================================================================
+SECTION G: INTERVIEW ASSISTANT UPDATES
+================================================================================
+Implemented vs. Requirement Traceability (as of 2026-12-29):
+- HR selects a shortlisted candidate (`hr_decision == "Shortlist"` enforced):
+  IMPLEMENTED in `interview_validators.py` and `interview_assistant_ui.py`.
+- HR explicitly clicks "Generate Interview Questions" (Gemini called ONLY then):
+  IMPLEMENTED (`POST /interview/generate-questions`; opening UI or switching
+  candidates triggers at most `GET /interview/questions/{candidate_id}`).
+- Questions grounded in JD, resume, projects, and problem-solving scenarios:
+  IMPLEMENTED via `build_interview_question_prompt()` (`30%` JD-Based, `25%`
+  Resume-Based, `35%` Project-Based, `10%` Problem-Solving / Scenario-Based,
+  configurable via `QuestionDistributionConfig`, default target 18 questions).
+- Project-based questions receive highest priority & span multiple projects:
+  IMPLEMENTED in `interview_prompts.py` and `question_formatter.py` (`Project-Based`
+  sorted first; `related_project` grounded against actual resume projects;
+  no-project resumes scrub `Project-Based` items and emit a warning).
+- Questions grouped by category & displayed in clean, readable Streamlit cards:
+  IMPLEMENTED in `interview_assistant_ui.py` (`_CATEGORY_SECTIONS` headings +
+  bordered `_render_question_card()` with Difficulty badge, `Related Skill`,
+  optional `Related Project`, `Expected Answer Points`, `Follow-up Questions`).
+- Resume Evidence & Evaluation Objective fields excluded everywhere:
+  IMPLEMENTED on 2026-12-29 (`interview_schema.py`, `interview_prompts.py`,
+  `question_formatter.py`, `interview_assistant_ui.py`, verified by
+  `test_interview_assistant.py`).
+- Cached retrieval without calling Gemini again & confirmed regeneration:
+  IMPLEMENTED (`GET /interview/questions/{candidate_id}`, sequential `POST`
+  cache hit, `confirm_regenerate=true` requirement, `v1/v2` version tracking,
+  and HTTP 409 lock for concurrent duplicate requests).
+- Live unmocked Gemini Interview Question output quality:
+  NOT VERIFIED live (automated test suite uses mocked `call_gemini_structured`).
+
+================================================================================
+SECTION H: PENDING WORK & FUTURE IMPROVEMENTS
+================================================================================
+1. Persistent Database & Object Storage (Planned / Not Implemented):
+   - Batches, JDs, extracted resumes, reports, HR decisions, and interview
+     questions are ephemeral in-memory session state and reset on Uvicorn restart.
+2. Live End-to-End Verification with Real Gemini API (Pending):
+   - All 127 automated tests mock Gemini API calls. Live verification against
+     the active `GEMINI_API_KEY` and `GEMINI_MODEL` (`gemini-3.5-flash-lite` vs.
+     currently active Gemini model IDs) is pending.
+3. Step 06 UI Display for `partially_matched_skills` (Known Limitation):
+   - Related non-equivalent framework matches (e.g., `PyTorch` when JD requires
+     `TensorFlow`) are computed under `skill_matching_details.partially_matched_skills`
+     but `streamlit_app.py` Step 06 currently renders only `matched_skills`,
+     `missing_skills`, and `uncertain_skills`.
+4. Interview Assistant JSON Export & Persistent Storage (Known Note):
+   - After simplifying `interview_assistant_ui.py` cards on 2026-12-29, raw JSON
+     display and inline JSON download button were omitted from the card view;
+     `GET /interview/questions/{candidate_id}` still provides the structured JSON
+     via API, while persistent database saving remains Planned.
+5. Authentication, Role-Based Access & Production Queue Broker (Planned):
+   - Currently intended strictly for local internal HR-support operation without
+     user login, RBAC, or distributed queue workers (Celery/Redis).
+6. Legacy UI Cleanup & Shareable ZIP Refresh (Pending Maintenance):
+   - Standalone legacy test UIs (`streamlit_test_ui.py`,
+     `streamlit_upload_test_ui.py`) and pre-Module-3 archive
+     `LT_Recruitment_Assistant_Project.zip` (generated prior to Interview
+     Assistant creation) exist in root; regenerate zip if sharing latest code.
+
+================================================================================
+CHANGELOG ENTRIES (LATEST FIRST)
+================================================================================
+
+==================================================
+VERSION / UPDATE: Update-06 (Documentation Sync)
+DATE: 2026-12-30
+CATEGORY: Documentation
+
+TITLE:
+Updated README.md and Created Standalone Project Changelog (changelog.txt)
+
+DESCRIPTION:
+Updated README.md to match the complete codebase (Modules 1-3, dynamic scoring,
+PDF/DOCX/DOC resume upload, JD ingestion routes, and simplified Interview
+Assistant) and created standalone changelog.txt documenting full history,
+architecture, modules, fixes, and pending work.
+
+REASON:
+Documentation had fallen behind Module 3 Interview Assistant additions and the
+2026-12-29 question card simplification.
+
+FILES CREATED:
+- changelog.txt
+
+FILES MODIFIED:
+- README.md (updated earlier on 2026-12-30 prior to changelog creation)
+
+IMPLEMENTATION DETAILS:
+Documented all implemented controllers, services, schemas, prompts, test files,
+and exact FastAPI routes without modifying or connecting any application code
+to changelog.txt.
+
+STATUS:
+Completed
+==================================================
+
+==================================================
+VERSION / UPDATE: Update-05 (Module 3 UI & Schema Refinement)
+DATE: 2026-12-29
+CATEGORY: Improvement
+
+TITLE:
+Simplified Interview Question Schema and Upgraded Streamlit Question Cards
+
+DESCRIPTION:
+Removed `Evaluation Objective` and `Resume Evidence` fields across the Interview
+Assistant schema, prompt, formatter, tests, and Streamlit UI, and redesigned
+the question display into clean, HR-readable bordered cards grouped under
+numbered category headings without internal AI explanations or raw JSON output.
+
+REASON:
+HR reviewers needed concise, actionable interview questions rather than internal
+AI rationales or raw JSON/dictionary clutter.
+
+FILES CREATED:
+None
+
+FILES MODIFIED:
+- backend/schemas/interview_schema.py
+- backend/prompts/interview_prompts.py
+- backend/services/interview_assistant/question_formatter.py
+- interview_assistant_ui.py
+- backend/tests/test_interview_assistant.py
+
+IMPLEMENTATION DETAILS:
+Updated `InterviewQuestion` and `GeminiInterviewQuestionItem` to retain only
+`question_id`, `question`, `category`, `difficulty`, `related_skill`,
+`related_project` (enforced null outside `Project-Based`),
+`expected_answer_points`, and `follow_up_questions`. Updated `_render_question_card`
+in `interview_assistant_ui.py` to display bordered cards under 4 category headers.
+Verified via `pytest backend/tests -v`: 127 passed, 0 failed.
+
+STATUS:
+Completed (verified with mocked Gemini & Streamlit AppTest; live Gemini run
+Not Verified)
+==================================================
+
+==================================================
+VERSION / UPDATE: Update-04 (Module 3 Feature Addition)
+DATE: 2026-12-29
+CATEGORY: Feature
+
+TITLE:
+Added Optional AI-Powered Interview Question Generator (Module 3)
+
+DESCRIPTION:
+Implemented an isolated Interview Assistant module allowing HR to explicitly
+generate project-prioritized interview questions for shortlisted candidates,
+retrieve cached questions without additional Gemini calls, block duplicate
+concurrent requests, and confirm explicit regenerations.
+
+REASON:
+Provide HR with candidate-specific and project-focused interview preparation
+while keeping Gemini API calls strictly optional and button-triggered.
+
+FILES CREATED:
+- backend/schemas/interview_schema.py
+- backend/prompts/interview_prompts.py
+- backend/controllers/interview_controller.py
+- backend/services/interview_assistant/__init__.py
+- backend/services/interview_assistant/interview_question_generator.py
+- backend/services/interview_assistant/interview_validators.py
+- backend/services/interview_assistant/question_formatter.py
+- interview_assistant_ui.py
+- backend/tests/test_interview_assistant.py
+
+FILES MODIFIED:
+- backend/main.py (mounted `interview_router`)
+- streamlit_app.py (added Step 07 hook to `render_interview_assistant_section`)
+
+IMPLEMENTATION DETAILS:
+Reused `call_gemini_structured` from `jd_generator.py` and candidate/batch
+state from `resume_queue_service` without modifying existing completed modules.
+Added per-candidate in-flight lock (`409` on concurrent calls), versioned
+in-memory cache, `Shortlist` decision check, and no-project scrubbing.
+Verified via `pytest backend/tests -v`: 127 passed, 0 failed.
+
+STATUS:
+Completed (automated suite passed; live Gemini run Not Verified)
+==================================================
+
+==================================================
+VERSION / UPDATE: Update-03 (Git Commit b97ed0e / Merge 5f11c71)
+DATE: 2026-12-19 (work finalized 2026-12-18 / committed 2026-12-19)
+CATEGORY: Feature / Improvement / Bug Fix
+
+TITLE:
+Fully Dynamic Worker Scoring Categories & Enhanced JD-vs-Resume Matching
+
+DESCRIPTION:
+Removed hardcoded scoring category rejections (fixing HTTP 422 on custom names
+such as `ATS Score`), implemented dynamic category interpretation and multi-strategy
+evaluation, upgraded hybrid skill/experience/project matching, and expanded
+Steps 05-07 UI + JSON exports.
+
+REASON:
+Allow HR workers to define custom scoring rubrics summing to 100% and improve
+matching accuracy across typos, hierarchies, non-matching job titles, and
+duplicate projects.
+
+FILES CREATED:
+None (extended existing MVC files)
+
+FILES MODIFIED:
+- backend/controllers/upload_controller.py
+- backend/prompts/candidate_evaluation_prompt.py
+- backend/schemas/matching_schema.py
+- backend/schemas/report_schema.py
+- backend/services/resume_processing/candidate_scoring_service.py
+- backend/services/resume_processing/evaluation_report_service.py
+- backend/services/resume_processing/jd_matching_service.py
+- backend/services/resume_processing/queue_service.py
+- backend/tests/test_ai_execution_trace.py
+- backend/tests/test_enterprise_guardrails.py
+- backend/tests/test_hybrid_matching_benchmark.py
+- backend/tests/test_module2_resumes.py
+- streamlit_app.py
+- streamlit_upload_test_ui.py
+
+IMPLEMENTATION DETAILS:
+Added `normalize_category_name_key`, `interpret_scoring_categories`, `_evaluate_ats_score`,
+`_evaluate_cue_category`, `_evaluate_domain_knowledge_criterion`,
+`_evaluate_custom_categories_hybrid_batch`, and `calculate_dynamic_component_scores`.
+Expanded `SKILL_TAXONOMY` & `_SKILL_ALIASES`, added `_score_work_entry_jd_relevance`,
+project snippet deduplication, and `partial_related` framework guardrails.
+Verified post-fix with `pytest backend/tests -v`: 123 passed, 0 failed.
+
+STATUS:
+Completed
+==================================================
+
+==================================================
+VERSION / UPDATE: Update-02 (Initial Git Baseline Commit 5723ff2)
+DATE: Pre-2026-12-17 to 2026-12-17 (Exact intermediate dates Unknown)
+CATEGORY: Feature / Refactoring
+
+TITLE:
+Completed Module 1, Module 2, MVC Restructuring, Universal Matching & Trace Tools
+
+DESCRIPTION:
+Consolidated codebase into `backend/` MVC architecture implementing Module 1
+(JD Generation with smart skill recommendations and optional education
+auto-inference), Module 2 (20-resume async batch queue, PDF/DOCX/DOC extraction,
+JD PDF/DOCX/JSON ingestion, 4-level universal skill matching, normalization &
+fuzzy typo correction, enterprise guardrails, evaluation reports, HR shortlisting),
+unified single-page `streamlit_app.py`, and optional temporary `backend/debug/`
+AI execution trace monitor.
+
+REASON:
+Deliver an end-to-end internal HR screening workflow with enterprise accuracy,
+token cost controls, developer trace visibility, and clean MVC modularity.
+
+FILES CREATED:
+58 tracked files committed in `5723ff2` (including `backend/controllers/*`,
+`backend/schemas/*`, `backend/services/jd_generation/*`,
+`backend/services/resume_processing/*`, `backend/prompts/*`, `backend/workers/*`,
+`backend/debug/*`, `backend/tests/*`, `streamlit_app.py`, `streamlit_test_ui.py`,
+`streamlit_upload_test_ui.py`, `README.md`).
+
+FILES MODIFIED:
+None (initial Git baseline snapshot; earlier incremental iterations predate Git
+history tracking and exact timestamps are Unknown).
+
+IMPLEMENTATION DETAILS:
+Established centralized Gemini client wrapper (`jd_generator.py`), SHA-256
+deduplication and caches (`upload_service.py`, `resume_extraction_service.py`,
+`jd_matching_service.py`), deterministic Python scoring and fallback evaluation
+(`candidate_scoring_service.py`, `evaluation_report_service.py`), and continuous
+7-step Streamlit workflow.
+
+STATUS:
+Completed
+==================================================

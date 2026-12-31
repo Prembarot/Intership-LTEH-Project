@@ -668,3 +668,4 @@ def register_debug_routes(app: FastAPI) -> None:
         )
 
     app.include_router(debug_router)
+    
